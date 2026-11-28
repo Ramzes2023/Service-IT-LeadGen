@@ -171,6 +171,39 @@ def native_init_trace(conn, card):
     return result
 
 
+def native_checkpoint_details(rows, item, report_key, compute):
+    """Fixed enums and digest equality only; never disclose receipt or CRM values."""
+    namespaces = frozenset((
+        "AI_NINE_V1", "OWN_STOP_V1", "CRM_DUP_V1", "KANBAN_TITLE_V1",
+        "TASK_V1", "FNS_CRM_V1", "PROVISIONAL_SCORE_V1", "FREE_MSP_SCORE_V1",
+        "B2B_RESEARCH_V1", "B2B_RESEARCH_V2", "B2B_RESEARCH_V3", "B2B_RESEARCH_V4",
+        "B2B_PUBLIC_INN_V1", "B2B_PUBLIC_INN_V2",
+    ))
+    states = ("RESERVED", "WRITE_INTENT", "UNCERTAIN", "LEASE_LOST",
+              "HOLD", "HOLD_9_WRITTEN", "HOLD_9_PRESENT", "IDLE",
+              "NEEDS_REVIEW", "VERIFIED")
+    unresolved = frozenset(states[:4])
+    result = {"NATIVE_UNRESOLVED_COUNT": 0, "NATIVE_UNKNOWN_COUNT": 0}
+    for namespace, status, names, salt, digest in rows:
+        if status in unresolved:
+            result["NATIVE_UNRESOLVED_COUNT"] += 1
+        if namespace not in namespaces or status not in states:
+            result["NATIVE_UNKNOWN_COUNT"] += 1
+            continue
+        label = "NATIVE_" + namespace + "_"
+        result[label + status] = True
+        checkpoint = (isinstance(names, list) and len(names) in (1, 2, 3, 9, 12)
+                      and all(isinstance(k, str) for k in names)
+                      and len(set(names)) == len(names)
+                      and salt is not None and digest is not None)
+        result[label + "CHECKPOINT"] = checkpoint
+        result[label + "REPORT_COVERED"] = checkpoint and report_key in names
+        result[label + "CURRENT_DIGEST_MATCH"] = (
+            checkpoint and all(k in item for k in names)
+            and proof({k: item[k] for k in names}, salt, digest, compute) == "YES")
+    return result
+
+
 def bootstrap_pg_preflight(conn, card, source):
     """Exact candidate's no-write gate, in caller's read-only transaction."""
     row = conn.execute("""
@@ -299,6 +332,7 @@ def main():
     from leadpilot.serviceit_vps_pg_queue import db, secret_file
     from leadpilot.serviceit_vps_b2b_dossier_v11_worker import compute_digest, eligible_one
     from leadpilot.serviceit_b2b_dossier_v11 import STATUS, REPORT, LIMIT_TEXT, LIMIT_REPORT
+    from leadpilot.serviceit_vps_native_fence import digested
     from leadpilot.serviceit_vps_b2b_deep_research import safe_notice
     from leadpilot.serviceit_enrichment_worker import Rest, normalized, validate_identity, FIELDS
     from leadpilot.serviceit_windows_autofill import preliminary_fields
@@ -326,6 +360,7 @@ def main():
         data = {}
         revisions = {}
         notices = {}
+        native_checkpoints = []
         candidate = eligible_one(conn)
         emit("V11_NEXT_ELIGIBLE_CARD", int(candidate[0]) if candidate else 0)
         for tender in TARGETS:
@@ -388,6 +423,11 @@ def main():
                     if tender == 4700472 and row[1] == 259:
                         emit(f"TENDER_{tender}_BOOTSTRAP_PG_GATE", "YES" if
                              bootstrap_pg_preflight(conn, row[1], source) else "NO")
+                        native_checkpoints = conn.execute(
+                            "SELECT namespace,status,field_names,digest_salt,expected_digest "
+                            "FROM serviceit_vps_native_receipts WHERE card_id=%s ORDER BY namespace",
+                            (row[1],),
+                        ).fetchall()
                         for key, value in bootstrap_pg_details(conn, row[1], source).items():
                             emit(f"TENDER_{tender}_"+key, "YES" if value else "NO")
                     v10, research = v11_prerequisites(conn, row[1])
@@ -443,6 +483,10 @@ def main():
                     emit(label+"SPARSE_SNAPSHOT_VALID", "YES" if sparse_ok else "NO")
                     emit(label+"SIGNED_NOTICE_CARD_MATCH", "YES" if source_ok else "NO")
                     if tender == 4700472 and card == 259 and source_ok:
+                        for key, value in native_checkpoint_details(
+                            native_checkpoints, item, REPORT, digested
+                        ).items():
+                            emit(label+key, ("YES" if value else "NO") if type(value) is bool else value)
                         for key, value in bootstrap_crm_preflight(
                             item, AI_FIELDS, FIELDS, STATUS, preliminary_fields
                         ).items():

@@ -342,3 +342,51 @@ def test_bootstrap_value_details_no_values_or_implicit_provenance(capsys):
     assert not bootstrap_value_details(item, fields, "P_", unavailable)[
         "BOOTSTRAP_SOURCE_TEMPLATE_EVALUATED"]
     assert capsys.readouterr().out == ""
+
+
+def test_native_checkpoint_details_only_safe_metadata_and_exact_readback(capsys):
+    from ops.serviceit_vps_b2b_exact_receipt_audit import native_checkpoint_details
+    from hashlib import sha256
+    import json
+
+    def digest(fields, salt):
+        return sha256(salt + json.dumps(fields, sort_keys=True).encode()).digest()
+
+    item = {"report": "private report", "title": "private title"}
+    salt = b"x" * 16
+    rows = [
+        ("AI_NINE_V1", "HOLD", None, None, None),
+        ("TASK_V1", "RESERVED", None, None, None),
+        ("B2B_RESEARCH_V3", "WRITE_INTENT", ["report"], salt,
+         digest({"report": item["report"]}, salt)),
+        ("KANBAN_TITLE_V1", "UNCERTAIN", ["title"], salt, b"z" * 32),
+        ("OWN_STOP_V1", "LEASE_LOST", ["missing"], salt, b"z" * 32),
+        ("UNKNOWN_PRIVATE_NAMESPACE", "RESERVED", None, None, None),
+    ]
+    result = native_checkpoint_details(rows, item, "report", digest)
+    assert result["NATIVE_UNRESOLVED_COUNT"] == 5
+    assert result["NATIVE_UNKNOWN_COUNT"] == 1
+    assert result["NATIVE_TASK_V1_RESERVED"] is True
+    assert result["NATIVE_TASK_V1_CHECKPOINT"] is False
+    assert result["NATIVE_B2B_RESEARCH_V3_REPORT_COVERED"] is True
+    assert result["NATIVE_B2B_RESEARCH_V3_CURRENT_DIGEST_MATCH"] is True
+    assert result["NATIVE_KANBAN_TITLE_V1_CURRENT_DIGEST_MATCH"] is False
+    assert result["NATIVE_OWN_STOP_V1_CURRENT_DIGEST_MATCH"] is False
+    assert "private" not in str(result).lower()
+    assert "UNKNOWN_PRIVATE_NAMESPACE" not in result
+    assert capsys.readouterr().out == ""
+
+
+def test_native_checkpoint_details_invalid_fields_and_empty_readback():
+    from ops.serviceit_vps_b2b_exact_receipt_audit import native_checkpoint_details
+
+    def forbidden(*args):
+        raise AssertionError("must not hash malformed or absent fields")
+
+    result = native_checkpoint_details(
+        [("AI_NINE_V1", "WRITE_INTENT", ["report", "report"], b"x" * 16, b"z" * 32),
+         ("TASK_V1", "UNCERTAIN", ["missing"], b"x" * 16, b"z" * 32)],
+        {}, "report", forbidden)
+    assert result["NATIVE_AI_NINE_V1_CHECKPOINT"] is False
+    assert result["NATIVE_AI_NINE_V1_CURRENT_DIGEST_MATCH"] is False
+    assert result["NATIVE_TASK_V1_CURRENT_DIGEST_MATCH"] is False

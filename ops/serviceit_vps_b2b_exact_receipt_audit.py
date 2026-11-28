@@ -197,6 +197,56 @@ def bootstrap_pg_preflight(conn, card, source):
     return bool(row and row[0] is True)
 
 
+def bootstrap_pg_details(conn, card, source):
+    """Break down the unchanged aggregate gate; expose only fixed booleans."""
+    row = conn.execute("""
+        SELECT
+            EXISTS (SELECT 1 FROM serviceit_vps_b2b_inbox
+                    WHERE card_id=%s AND source_id=%s AND state='VERIFIED'),
+            EXISTS (SELECT 1 FROM serviceit_vps_new_cards
+                    WHERE card_id=%s AND status='REVIEW' AND attempts=1
+                      AND last_result='EXACT_WORKER_REVIEW'),
+            EXISTS (SELECT 1 FROM serviceit_vps_native_receipts
+                    WHERE card_id=%s AND namespace='AI_NINE_V1'
+                      AND status='HOLD' AND field_names IS NULL
+                      AND digest_salt IS NULL AND expected_digest IS NULL),
+            EXISTS (SELECT 1 FROM serviceit_vps_native_receipts
+                    WHERE card_id=%s AND namespace='B2B_RESEARCH_V4'
+                      AND status='HOLD' AND field_names IS NULL
+                      AND digest_salt IS NULL AND expected_digest IS NULL),
+            NOT EXISTS (SELECT 1 FROM serviceit_vps_native_receipts
+                        WHERE card_id=%s AND status IN
+                        ('RESERVED','WRITE_INTENT','UNCERTAIN','LEASE_LOST')),
+            NOT EXISTS (SELECT 1 FROM serviceit_vps_b2b_dossier_v11_receipts
+                        WHERE card_id=%s)
+    """, (card, source, card, card, card, card, card)).fetchone()
+    keys = ("PG_IDENTITY", "PG_QUEUE_REASON", "PG_INIT_NULL_CHECKPOINT",
+            "PG_V4_NULL_CHECKPOINT", "PG_NO_UNCERTAIN_NATIVE", "PG_NO_V11")
+    return {"BOOTSTRAP_"+key: bool(row and len(row) == len(keys) and row[i] is True)
+            for i, key in enumerate(keys)}
+
+
+def bootstrap_value_details(item, fields, prefix, source_expected):
+    """Fixed semantic slots and source-template equality; never expose values."""
+    names = ("AI_STATUS", "AI_SUMMARY", "AI_QUOTE", "AI_HYPOTHESIS",
+             "AI_LIMITATIONS", "AI_RECOMMENDATION", "AI_NEXT_ACTION",
+             "AI_MANAGER_BRIEF", "AI_FULL_REPORT")
+    existing = {k: item[k] for k in fields if k in item and item[k] not in (None, "")}
+    result = {"BOOTSTRAP_VALUE_"+name: prefix+name in existing for name in names}
+    result["BOOTSTRAP_SOURCE_TEMPLATE_EVALUATED"] = False
+    result["BOOTSTRAP_SOURCE_TEMPLATE_EQUAL"] = False
+    try:
+        expected = source_expected()
+        if type(expected) is dict and set(expected) == set(fields):
+            result["BOOTSTRAP_SOURCE_TEMPLATE_EVALUATED"] = True
+            result["BOOTSTRAP_SOURCE_TEMPLATE_EQUAL"] = (
+                len(existing) == 1 and all(type(v) is str and bool(v.strip())
+                and expected[k] == v for k, v in existing.items()))
+    except Exception:
+        pass
+    return result
+
+
 def bootstrap_crm_preflight(item, fields, all_fields, status_key, preliminary):
     """Fixed booleans only; equality is compatibility, not authorship proof."""
     readable = all(k in item for k in all_fields)
@@ -252,7 +302,8 @@ def main():
     from leadpilot.serviceit_vps_b2b_deep_research import safe_notice
     from leadpilot.serviceit_enrichment_worker import Rest, normalized, validate_identity, FIELDS
     from leadpilot.serviceit_windows_autofill import preliminary_fields
-    from leadpilot.serviceit_b2b_hold_ai_fields import AI_FIELDS, PREFIX
+    from leadpilot.serviceit_b2b_hold_ai_fields import AI_FIELDS, PREFIX, hold_analysis_fields
+    from leadpilot.b2b_email_opportunity_bridge import classify_services
     emit("COORDINATOR_IMPORTS", "YES")
     env = dict(os.environ)
     with db(env) as conn, conn.transaction():
@@ -337,6 +388,8 @@ def main():
                     if tender == 4700472 and row[1] == 259:
                         emit(f"TENDER_{tender}_BOOTSTRAP_PG_GATE", "YES" if
                              bootstrap_pg_preflight(conn, row[1], source) else "NO")
+                        for key, value in bootstrap_pg_details(conn, row[1], source).items():
+                            emit(f"TENDER_{tender}_"+key, "YES" if value else "NO")
                     v10, research = v11_prerequisites(conn, row[1])
                     emit(f"TENDER_{tender}_V10_GATE", v10)
                     emit(f"TENDER_{tender}_RESEARCH_V4_GATE", research)
@@ -392,6 +445,11 @@ def main():
                     if tender == 4700472 and card == 259 and source_ok:
                         for key, value in bootstrap_crm_preflight(
                             item, AI_FIELDS, FIELDS, STATUS, preliminary_fields
+                        ).items():
+                            emit(label+key, "YES" if value else "NO")
+                        for key, value in bootstrap_value_details(
+                            item, AI_FIELDS, PREFIX, lambda: hold_analysis_fields(
+                                notices[tender], classify_services(notices[tender]["subject"]))
                         ).items():
                             emit(label+key, "YES" if value else "NO")
                 if row and row[2] == "VERIFIED" and same:

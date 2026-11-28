@@ -290,3 +290,55 @@ def test_bootstrap_crm_preflight_fixed_booleans_only(capsys):
     assert not preflight({**item, "status": "HOLD"})["BOOTSTRAP_STATUS_EMPTY"]
     assert not preflight({k: v for k, v in item.items() if k != "report"})["BOOTSTRAP_FIELDS_READABLE"]
     assert capsys.readouterr().out == ""
+
+
+def test_bootstrap_pg_details_isolate_failed_predicates():
+    from ops.serviceit_vps_b2b_exact_receipt_audit import bootstrap_pg_details
+
+    class Conn:
+        def execute(self, sql, params):
+            assert sql.strip().startswith("SELECT")
+            assert params == (259, "B2B-CENTER-4700472", 259, 259, 259, 259, 259)
+            assert sql.count("expected_digest IS NULL") == 2
+            assert "last_result='EXACT_WORKER_REVIEW'" in sql
+            assert "LEASE_LOST" in sql
+            return self
+
+        def fetchone(self):
+            return (True, False, False, True, True, True)
+
+    assert bootstrap_pg_details(Conn(), 259, "B2B-CENTER-4700472") == {
+        "BOOTSTRAP_PG_IDENTITY": True,
+        "BOOTSTRAP_PG_QUEUE_REASON": False,
+        "BOOTSTRAP_PG_INIT_NULL_CHECKPOINT": False,
+        "BOOTSTRAP_PG_V4_NULL_CHECKPOINT": True,
+        "BOOTSTRAP_PG_NO_UNCERTAIN_NATIVE": True,
+        "BOOTSTRAP_PG_NO_V11": True,
+    }
+
+
+def test_bootstrap_value_details_no_values_or_implicit_provenance(capsys):
+    from ops.serviceit_vps_b2b_exact_receipt_audit import bootstrap_value_details
+
+    fields = {"P_AI_QUOTE", "P_AI_STATUS"}
+    item = {"P_AI_QUOTE": "private-text", "P_AI_STATUS": None}
+    result = bootstrap_value_details(
+        item, fields, "P_", lambda: {"P_AI_QUOTE": "private-text", "P_AI_STATUS": "HOLD"})
+    assert result["BOOTSTRAP_VALUE_AI_QUOTE"] is True
+    assert result["BOOTSTRAP_VALUE_AI_STATUS"] is False
+    assert result["BOOTSTRAP_SOURCE_TEMPLATE_EVALUATED"] is True
+    assert result["BOOTSTRAP_SOURCE_TEMPLATE_EQUAL"] is True
+    assert all(type(value) is bool for value in result.values())
+    assert "private-text" not in str(result)
+    assert not bootstrap_value_details(item, fields, "P_", lambda: {})[
+        "BOOTSTRAP_SOURCE_TEMPLATE_EQUAL"]
+    assert not bootstrap_value_details(
+        item, fields, "P_", lambda: {"P_AI_QUOTE": "other", "P_AI_STATUS": "HOLD"})[
+        "BOOTSTRAP_SOURCE_TEMPLATE_EQUAL"]
+
+    def unavailable():
+        raise ValueError("private-text")
+
+    assert not bootstrap_value_details(item, fields, "P_", unavailable)[
+        "BOOTSTRAP_SOURCE_TEMPLATE_EVALUATED"]
+    assert capsys.readouterr().out == ""

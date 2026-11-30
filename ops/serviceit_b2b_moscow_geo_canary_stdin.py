@@ -6,14 +6,28 @@ neither the live image nor the filesystem/CRM/PG state changes.
 """
 from pathlib import Path
 
-geo_code = Path("leadpilot/serviceit_b2b_moscow_geo.py").read_text(encoding="utf-8")
+# Exact PR #690 candidate, stored as a non-importable audit-only Git blob.
+# Never install or copy this into any running service. Fail closed on drift.
+import hashlib
+
+candidate = Path("ops/fixtures/b2b_geo_candidate_c3fb6ba.py.txt").read_bytes()
+assert hashlib.sha1(b"blob " + str(len(candidate)).encode("ascii") + b"\x00" + candidate).hexdigest() == "966188b55cb23a6cab81cdf8855c2bae4fcb431d"
+geo_code = candidate.decode("utf-8")
+compile(geo_code, "reviewed_b2b_geo.py", "exec")
 assert "def check_public_procurement_location" in geo_code
 assert "def classify_location_lines" in geo_code
 
-print("import json, os, sys, types")
+print("import json, os, sys, types, hashlib, importlib.util")
+print("from pathlib import Path")
 print("try:")
 print("    import httpx")
 print("    from leadpilot.serviceit_vps_pg_queue import db")
+print("    spec = importlib.util.find_spec('leadpilot.serviceit_b2b_moscow_geo')")
+print("    if not spec or not spec.origin or not Path(spec.origin).is_file():")
+print("        raise RuntimeError('installed geo source missing')")
+print("    print('MOSCOW_CANARY_INSTALLED_SOURCE_SHA256=' + hashlib.sha256(Path(spec.origin).read_bytes()).hexdigest().upper(), flush=True)")
+print("    print('MOSCOW_CANARY_CANDIDATE_COMMIT=C3FB6BA822E0995FFECD8D14FA6B2A03E022AA3C', flush=True)")
+print("    print('MOSCOW_CANARY_CANDIDATE_BLOB=966188B55CB23A6CAB81CDF8855C2BAE4FCB431D', flush=True)")
 print("    geo = types.ModuleType('leadpilot.serviceit_b2b_moscow_geo')")
 print("    geo.__package__ = 'leadpilot'")
 print("    sys.modules['leadpilot.serviceit_b2b_moscow_geo'] = geo")
@@ -42,6 +56,7 @@ try:
         tender_id = str(key).removeprefix("B2B-CENTER-")
         table[tender_id] = note if isinstance(note, dict) else json.loads(note)
     print("MOSCOW_CANARY_PG_READONLY=YES", flush=True)
+    decisions = {}
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
         # Diagnostic only: fixed public URLs, no promotion or retry of CRM.
         # Distinguish blocked fetch, identity mismatch, missing label and lot linkage.
@@ -113,12 +128,19 @@ try:
             result = geo.check_public_procurement_location(table[tender_id], client)
             if result not in counts:
                 raise ValueError("unexpected geo status")
+            decisions[tender_id] = result
             counts[result] += 1
             print(f"MOSCOW_CANARY_{tender_id}={result}", flush=True)
     for key,value in counts.items():
         print(f"MOSCOW_CANARY_{key}_COUNT={value}", flush=True)
     print("MOSCOW_CANARY_CRM_WRITES=0",flush=True)
     print("MOSCOW_CANARY_PG_WRITES=0",flush=True)
+    expected = {"4677923": "MOSCOW", "4679263": "MOSCOW", "4677837": "OUTSIDE",
+                "4701187": "MOSCOW", "4699964": "MOSCOW"}
+    passed = decisions == expected
+    print("MOSCOW_CANARY_CANDIDATE_EXPECTED=" + ("YES" if passed else "NO"), flush=True)
+    if not passed:
+        raise SystemExit(3)
 except Exception as exc:
     print("MOSCOW_CANARY_ERROR=" + type(exc).__name__.upper(), flush=True)
     raise SystemExit(2) from None

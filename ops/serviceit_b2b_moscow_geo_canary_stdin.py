@@ -43,6 +43,65 @@ try:
         table[tender_id] = note if isinstance(note, dict) else json.loads(note)
     print("MOSCOW_CANARY_PG_READONLY=YES", flush=True)
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
+        # Diagnostic only: fixed public URLs, no promotion or retry of CRM.
+        # Distinguish blocked fetch, identity mismatch, missing label and lot linkage.
+        if "4699964" in table:
+            from html.parser import HTMLParser
+            from urllib.parse import urljoin
+            import re
+            parent = "https://www.b2b-center.ru/market/crm-uslugi-brenda-apelsin/tender-4699964/"
+            child = "https://www.b2b-center.ru/market/crm-uslugi/tender-4699970/"
+            note = table["4699964"]
+
+            class LinkProbe(HTMLParser):
+                def __init__(self):
+                    super().__init__(convert_charrefs=True)
+                    self.hrefs = []
+                def handle_starttag(self, tag, attrs):
+                    if tag == "a":
+                        href = dict(attrs).get("href")
+                        if isinstance(href, str):
+                            self.hrefs.append(href)
+
+            def flag(key, value):
+                print("MOSCOW_CANARY_LOT_" + key + "=" + ("YES" if value else "NO"), flush=True)
+
+            def page(key, url, expected_id, subject, reciprocal):
+                try:
+                    geo._robots(client, url, geo.HOSTS)
+                    flag(key + "_ROBOTS_OK", True)
+                    raw = geo._get(client, url, geo.HOSTS)
+                    if not 100 <= len(raw) <= geo.TEXT_LIMIT:
+                        flag(key + "_SIZE_OK", False)
+                        return
+                    flag(key + "_SIZE_OK", True)
+                    visible = geo.VisibleText()
+                    visible.feed(raw)
+                    links = LinkProbe()
+                    links.feed(raw)
+                    flat = " ".join(visible.parts)
+                    flag(key + "_IDENTITY", geo.same_official_tender_head(flat, expected_id, subject)
+                         or geo.matched_excerpt(flat, expected_id, subject))
+                    flag(key + "_RECIPROCAL_LINK", any(urljoin(url, h).rstrip("/") == reciprocal.rstrip("/")
+                         for h in links.hrefs))
+                    organizer = note.get("organizer")
+                    flag(key + "_ORGANIZER_TEXT", isinstance(organizer, str) and len(organizer) > 3
+                         and " ".join(organizer.split()).casefold() in " ".join(flat.split()).casefold())
+                    flag(key + "_LOCATION_LABEL", any(geo.LOCATION_LABEL.match(" ".join(line.split())[:280])
+                         for line in visible.parts[:5000] if isinstance(line, str)))
+                    flag(key + "_SUPPLY_ADDRESS_TEXT", "адрес поставки" in flat.casefold())
+                    flag(key + "_PERFORMANCE_TEXT", "место оказания услуг" in flat.casefold())
+                    flag(key + "_KOROVIY_VAL_TEXT", "коровий вал" in flat.casefold())
+                    print("MOSCOW_CANARY_LOT_" + key + "_CLASS=" +
+                          geo.classify_location_lines(visible.parts), flush=True)
+                except (geo.ResearchBlocked, httpx.HTTPError, ValueError, TypeError, UnicodeError,
+                        OSError, AttributeError) as exc:
+                    print("MOSCOW_CANARY_LOT_" + key + "_ERROR=" +
+                          type(exc).__name__.upper(), flush=True)
+
+            if note.get("source_url") == parent:
+                page("PARENT", parent, "4699964", note.get("subject"), child)
+                page("CHILD", child, "4699970", "CRM услуги", parent)
         for tender_id in SOURCES:
             if tender_id not in table:
                 print(f"MOSCOW_CANARY_{tender_id}=ABSENT", flush=True)

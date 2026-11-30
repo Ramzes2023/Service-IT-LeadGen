@@ -40,7 +40,7 @@ jobs:
           printf '%s\n' "$VPS_KNOWN_HOSTS" > "$stage/hosts"
           chmod 0600 "$stage/id" "$stage/hosts"
           ssh-keygen -F "$VPS_HOST" -f "$stage/hosts" >/dev/null
-          files=(serviceit_b2b_moscow_geo.py serviceit_b2b_public_mirrors.py serviceit_public_evidence_research.py serviceit_vps_b2b_bridge.py b2b_email_opportunity_bridge.py)
+          files=(serviceit_b2b_moscow_geo.py)
           : > "$stage/shas"
           for name in "${files[@]}"; do
             python -m py_compile "leadpilot/$name"
@@ -57,7 +57,7 @@ jobs:
           done
           scp -i "$stage/id" "${opts[@]}" ops/serviceit_vps_b2b_writer_geo_upgrade.py "$target:$dest/promote.py"
           readarray -t hashes < "$stage/shas"
-          [[ "${#hashes[@]}" == 5 ]]
+          [[ "${#hashes[@]}" == 1 ]]
           arguments=()
           for value in "${hashes[@]}"; do
             [[ "$value" =~ ^[a-f0-9]{64}$ ]]
@@ -68,7 +68,7 @@ jobs:
           ssh -T -i "$stage/id" "${opts[@]}" "$target" "$remote" > "$stage/status" 2>/dev/null <<'REMOTE' || rc=$?
           set -euo pipefail
           id="$1"; controller="$2"; shift 2
-          [[ "$id" =~ ^[0-9]{7,16}$ && "$controller" =~ ^[a-f0-9]{64}$ && "$#" == 5 ]]
+          [[ "$id" =~ ^[0-9]{7,16}$ && "$controller" =~ ^[a-f0-9]{64}$ && "$#" == 1 ]]
           path="$HOME/serviceit/staging/b2b-writer-geo-$id/promote.py"
           [[ -f "$path" && ! -L "$path" ]]
           printf '%s  %s\n' "$controller" "$path" | sha256sum --check --status
@@ -77,5 +77,7 @@ jobs:
           grep -E '^(B2B_GEO_[A-Z0-9_]+|GEO_(COUNT_[A-Z]+|SAMPLE_[0-9]+|READONLY_COUNT|CRM_WRITES|PG_WRITES))=[A-Z0-9_]+$' "$stage/status" | tail -45 || true
           [[ "$rc" == 0 ]]
           grep -qx 'B2B_GEO_WRITER_DEPLOYED=YES' "$stage/status"
-          grep -qx 'B2B_GEO_RECEIVER_DEPLOYED=YES' "$stage/status"
+          grep -qx 'B2B_GEO_RECEIVER_UNCHANGED=YES' "$stage/status"
+          grep -qx 'B2B_GEO_MOSCOW_ONLY_ENABLED=YES' "$stage/status"
+          grep -qx 'B2B_GEO_ROLLBACK_SNAPSHOT=YES' "$stage/status"
           grep -qx 'B2B_GEO_CRM_WRITES_BY_INSTALLER=NO' "$stage/status"

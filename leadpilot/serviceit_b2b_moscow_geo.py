@@ -125,12 +125,17 @@ class LegacyRows(VisibleText):
     def handle_starttag(self, tag, attrs):
         super().handle_starttag(tag, attrs)
         if tag == "tr" and not self.skip:
-            self.row_stack.append((len(self.parts), len(self.links)))
+            # Layout tables often wrap the actual data table. Do not count
+            # their containing row as a second address or lot row.
+            if self.row_stack:
+                self.row_stack[-1][2] = True
+            self.row_stack.append([len(self.parts), len(self.links), False])
 
     def handle_endtag(self, tag):
         if tag == "tr" and not self.skip and self.row_stack:
-            start, link_start = self.row_stack.pop()
-            self.rows.append((self.parts[start:], self.links[link_start:]))
+            start, link_start, has_nested_rows = self.row_stack.pop()
+            if not has_nested_rows:
+                self.rows.append((self.parts[start:], self.links[link_start:]))
         super().handle_endtag(tag)
 
 

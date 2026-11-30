@@ -26,7 +26,7 @@ print("            print('MOSCOW_CANARY_MISSING_MODULE=' + missing, flush=True)"
 print("    print('MOSCOW_CANARY_IMPORT_ERROR=' + type(exc).__name__.upper(), flush=True)")
 print("    raise SystemExit(2) from None")
 print('''
-SOURCES = ("4675475", "4677160", "4677404", "4678279", "4676643")
+SOURCES = ("4677923", "4679263", "4677837", "4701187", "4699964")
 counts = {"MOSCOW": 0, "OUTSIDE": 0, "MIXED": 0, "UNKNOWN": 0}
 try:
     env = dict(os.environ)
@@ -34,7 +34,7 @@ try:
         con.execute("SET TRANSACTION READ ONLY")
         rows = con.execute(
             "SELECT source_id,notice_json FROM serviceit_vps_b2b_inbox "
-            "WHERE source_id = ANY(%s) AND state='VERIFIED' ORDER BY source_id",
+            "WHERE source_id = ANY(%s) AND state IN ('VERIFIED','REVIEW') ORDER BY source_id",
             ([f"B2B-CENTER-{s}" for s in SOURCES],),
         ).fetchall()
     table = {}
@@ -47,6 +47,10 @@ try:
             if tender_id not in table:
                 print(f"MOSCOW_CANARY_{tender_id}=ABSENT", flush=True)
                 continue
+            if tender_id == "4699964":
+                expected = "https://www.b2b-center.ru/market/crm-uslugi-brenda-apelsin/tender-4699964/"
+                print("MOSCOW_CANARY_4699964_SIGNED_PARENT_MATCH=" +
+                      ("YES" if table[tender_id].get("source_url") == expected else "NO"), flush=True)
             result = geo.check_public_procurement_location(table[tender_id], client)
             if result not in counts:
                 raise ValueError("unexpected geo status")

@@ -57,6 +57,50 @@ jobs:
                   return 255,""
           def out(name,value):
               print("B2BDEP_"+name+"="+("YES" if value is True else "NO" if value is False else "UNVERIFIED"))
+          def writer_attestation(item, env):
+              # Only compare values in memory. Emit fixed booleans/digests, never Env or inspect JSON.
+              old_sha="c54d5225eb5c1262404d8610b4659fcff912ffa13d994bd8988f971151007fcf"
+              image=item.get("Image","")
+              cid=item.get("Id","")
+              valid_image=bool(re.fullmatch(r"sha256:[a-f0-9]{64}",image))
+              out("WRITER_IMAGE_ID_VALID",valid_image)
+              if valid_image:
+                  print("B2BDEP_WRITER_IMAGE_ID="+image[7:].upper())
+              if re.fullmatch(r"[a-f0-9]{64}",cid):
+                  print("B2BDEP_WRITER_CONTAINER_ID="+cid.upper())
+              rc,raw=call("docker","image","inspect",image) if valid_image else (1,"")
+              images=json.loads(raw) if rc==0 and raw else []
+              identity=len(images)==1 and images[0].get("Id")==image
+              out("WRITER_IMAGE_ID_MATCH",identity)
+              rc,raw=call("docker","exec","serviceit-b2b-vps-writer-1","sha256sum","/app/leadpilot/serviceit_b2b_moscow_geo.py")
+              digest=raw.split()[0] if rc==0 and raw.split() else ""
+              out("WRITER_INSTALLED_SOURCE_MATCH",digest==old_sha)
+              if re.fullmatch(r"[a-f0-9]{64}",digest):
+                  print("B2BDEP_WRITER_SOURCE_SHA256="+digest.upper())
+              if identity:
+                  code="import hashlib;from pathlib import Path;print(hashlib.sha256(Path('/app/leadpilot/serviceit_b2b_moscow_geo.py').read_bytes()).hexdigest())"
+                  rc,raw=call("docker","run","--rm","--network","none","--user","10001:10001","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges","--entrypoint","python",image,"-B","-c",code)
+                  image_digest=raw.strip() if rc==0 else ""
+                  out("WRITER_IMAGE_SOURCE_MATCH",image_digest==old_sha)
+                  if re.fullmatch(r"[a-f0-9]{64}",image_digest):
+                      print("B2BDEP_WRITER_IMAGE_SOURCE_SHA256="+image_digest.upper())
+                  allowed=("SERVICEIT_PG_HOST","SERVICEIT_PG_PORT","SERVICEIT_PG_DB","SERVICEIT_PG_USER","SERVICEIT_PG_PASSWORD_FILE","SERVICEIT_VPS_B2B_RECEIVER_ENABLED","SERVICEIT_VPS_B2B_WRITER_ENABLED","SERVICEIT_VPS_B2B_GH_WRITERS_DISABLED_ACK","SERVICEIT_VPS_INTAKE_ENABLED","SERVICEIT_BITRIX_WEBHOOK_FILE","SERVICEIT_VPS_WRITER_MODE","SERVICEIT_VPS_CUTOVER_AUTHORIZED","SERVICEIT_VPS_OLD_GH_WRITERS_DISABLED_ACK","SERVICEIT_VPS_POLL_ENABLED","SERVICEIT_AI_PROVIDER","SERVICEIT_WORKER_MODEL_PRIVACY_APPROVED","SERVICEIT_ROUTERAI_PRIVACY_APPROVED","SERVICEIT_VPS_NATIVE_ACTIVATION_UTC","SERVICEIT_B2B_MOSCOW_ONLY_ENABLED")
+                  rows=images[0].get("Config",{}).get("Env",[])
+                  reconstructed=dict(x.split("=",1) for x in rows if isinstance(x,str) and "=" in x)
+                  reconstructed.update({k:env[k] for k in allowed if k in env})
+                  out("WRITER_ENV_RECONSTRUCTIBLE",reconstructed==env and len(item.get("Config",{}).get("Env",[]))==len(env))
+              else:
+                  out("WRITER_IMAGE_SOURCE_MATCH",None)
+                  out("WRITER_ENV_RECONSTRUCTIBLE",None)
+              out("WRITER_MOSCOW_STRICT",env.get("SERVICEIT_B2B_MOSCOW_ONLY_ENABLED")=="YES")
+              out("WRITER_MODE_LIVE",env.get("SERVICEIT_VPS_WRITER_MODE")=="LIVE")
+              out("WRITER_ROUTERAI",env.get("SERVICEIT_AI_PROVIDER")=="routerai")
+              config=item.get("Config",{})
+              host=item.get("HostConfig",{})
+              out("WRITER_ISOLATION_MATCH",config.get("User")=="10001:10001" and host.get("NetworkMode")=="host" and host.get("ReadonlyRootfs") is True)
+              out("WRITER_RUNTIME_MATCH",host.get("RestartPolicy",{}).get("Name")=="unless-stopped" and host.get("Init") is True and host.get("PidsLimit")==128 and host.get("Memory")==400*1024*1024 and "ALL" in (host.get("CapDrop") or []) and any(x.startswith("no-new-privileges") for x in (host.get("SecurityOpt") or [])) and config.get("Entrypoint")==["python"] and config.get("Cmd")==["-m","leadpilot.serviceit_vps_b2b_bridge"])
+              mounts={x.get("Destination"):x for x in item.get("Mounts",[])}
+              out("WRITER_SECRETS_READONLY",all(p in mounts and mounts[p].get("RW") is False for p in ("/run/secrets/serviceit_pg_password","/run/secrets/serviceit_bitrix_webhook")))
           for role in ("receiver","writer"):
               container="serviceit-b2b-vps-"+role+"-1"
               rc,raw=call("docker","inspect",container)
@@ -72,6 +116,8 @@ jobs:
                   if role=="receiver" and key.endswith(("WRITER_ENABLED","CUTOVER_AUTHORIZED","POLL_ENABLED","OLD_GH_WRITERS_DISABLED_ACK")):
                       continue
                   out(role.upper()+"_"+key.removeprefix("SERVICEIT_VPS_"),env.get(key)=="YES" if key in env else None)
+              if role=="writer":
+                  writer_attestation(item,env)
               mounts=item.get("Mounts",[])
               for name in ("serviceit_pg_password","serviceit_bitrix_webhook","serviceit_b2b_hmac"):
                   path="/run/secrets/"+name
@@ -94,8 +140,11 @@ jobs:
           out("COMPOSE_AVAILABLE",rc==0)
           print("B2BDEP_PREFLIGHT_DONE=YES")
           PY
-          grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED)$' "$RUNNER_TEMP/b2b-check/status" | head -70
+          grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64}) "$RUNNER_TEMP/b2b-check/status" | head -70
           grep -qx 'B2BDEP_PREFLIGHT_DONE=YES' "$RUNNER_TEMP/b2b-check/status"
+          for check in IMAGE_ID_VALID IMAGE_ID_MATCH INSTALLED_SOURCE_MATCH IMAGE_SOURCE_MATCH ENV_RECONSTRUCTIBLE MOSCOW_STRICT MODE_LIVE ROUTERAI ISOLATION_MATCH RUNTIME_MATCH SECRETS_READONLY; do
+            grep -qx "B2BDEP_WRITER_${check}=YES" "$RUNNER_TEMP/b2b-check/status"
+          done
       - name: Publish sanitized statuses to issue
         if: always()
         shell: bash
@@ -103,6 +152,22 @@ jobs:
           set -euo pipefail
           f="$RUNNER_TEMP/b2b-check/status"
           summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED)$' "$f" 2>/dev/null | head -70 || true)"
+          [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
+          msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
+          gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true
+ "$RUNNER_TEMP/b2b-check/status" | head -70
+          grep -qx 'B2BDEP_PREFLIGHT_DONE=YES' "$RUNNER_TEMP/b2b-check/status"
+      - name: Publish sanitized statuses to issue
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/b2b-check/status"
+          summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64}) "$f" 2>/dev/null | head -70 || true)"
+          [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
+          msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
+          gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true
+ "$f" 2>/dev/null | head -70 || true)"
           [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
           msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
           gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true

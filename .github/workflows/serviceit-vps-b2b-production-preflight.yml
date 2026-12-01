@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 868fb06e9543023dbcf3900c8a4ccb8f644ce7b3
+          ref: 38e776b057557b7ca3d6a435ca7a90ebaec68143
           path: recovery-candidate
       - name: Prepare pinned SSH
         shell: bash
@@ -172,17 +172,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$(git -C recovery-candidate rev-parse HEAD)" == 868fb06e9543023dbcf3900c8a4ccb8f644ce7b3 ]]
+          [[ "$(git -C recovery-candidate rev-parse HEAD)" == 38e776b057557b7ca3d6a435ca7a90ebaec68143 ]]
           stage="$RUNNER_TEMP/b2b-check"
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]{7,16}$ ]]
           python - <<'PY' > "$stage/recovery-probe.py"
           from pathlib import Path
           code=Path("recovery-candidate/ops/serviceit_b2b_geo_review_recovery.py").read_text("utf-8")
           compile(code,"candidate.py","exec")
-          print("import os, httpx, types")
+          snapshot=Path("recovery-candidate/ops/serviceit_b2b_geo_review_snapshot.py").read_text("utf-8")
+          compile(snapshot,"snapshot.py","exec")
+          print("import os, httpx, types, sys, hashlib")
           print("from leadpilot.serviceit_vps_pg_queue import db, secret_file")
           print("from leadpilot.bitrix_metadata_audit import validate_webhook")
-          print("candidate=types.ModuleType('recovery_candidate')")
-          print("exec(compile("+repr(code)+",'candidate.py','exec'),candidate.__dict__)")
+          print("pkg=types.ModuleType('ops'); pkg.__path__=[]; sys.modules['ops']=pkg")
+          print("def load(name, code):\n    mod=types.ModuleType('ops.'+name); sys.modules[mod.__name__]=mod; setattr(pkg,name,mod); exec(compile(code,name+'.py','exec'),mod.__dict__); return mod")
+          print("candidate=load('serviceit_b2b_geo_review_recovery',"+repr(code)+")")
+          print("snapshot=load('serviceit_b2b_geo_review_snapshot',"+repr(snapshot)+")")
+          print("candidate_sha="+repr("38e776b057557b7ca3d6a435ca7a90ebaec68143"))
           print("""
           try:
               env=dict(os.environ)
@@ -201,6 +207,10 @@ jobs:
                       raise RuntimeError("SESSION_NOT_READONLY")
                   with httpx.Client(trust_env=False,follow_redirects=False,timeout=15,event_hooks={"request":[read_only_request]}) as client:
                       fingerprint=candidate.preflight(con,client,webhook,env)
+                      args=dict(expected_snapshot=fingerprint,release_sha=candidate_sha,run_id=sys.argv[1])
+                      raw=snapshot.capture_snapshot(con,**args)
+                      snapshot.validate_snapshot(raw,expected_digest=hashlib.sha256(raw).hexdigest(),**args)
+              print("B2BREC_SNAPSHOT_IN_MEMORY_VALID=YES")
               print("B2BREC_PREFLIGHT_FINGERPRINT="+fingerprint.upper())
               print("B2BREC_PREFLIGHT_PASSED=YES")
               print("B2BREC_PG_WRITES=0")
@@ -213,10 +223,11 @@ jobs:
           PY
           opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o UserKnownHostsFile="$stage/known_hosts" -o BatchMode=yes -o ConnectTimeout=15)
           rc=0
-          ssh -T -i "$stage/id" "${opts[@]}" "$VPS_USER@$VPS_HOST" 'docker exec -i serviceit-b2b-vps-writer-1 python -B -' < "$stage/recovery-probe.py" > "$stage/recovery-status" 2>/dev/null || rc=$?
+          ssh -T -i "$stage/id" "${opts[@]}" "$VPS_USER@$VPS_HOST" "docker exec -i serviceit-b2b-vps-writer-1 python -B - $GITHUB_RUN_ID" < "$stage/recovery-probe.py" > "$stage/recovery-status" 2>/dev/null || rc=$?
           grep -E '^B2BREC_[A-Z0-9_]+=(YES|NO|0|[A-F0-9]{64}|[A-Z_]{1,60})$' "$stage/recovery-status" || true
           [[ "$rc" == 0 ]]
           grep -qx 'B2BREC_PREFLIGHT_PASSED=YES' "$stage/recovery-status"
+          grep -qx 'B2BREC_SNAPSHOT_IN_MEMORY_VALID=YES' "$stage/recovery-status"
           grep -qx 'B2BREC_PG_WRITES=0' "$stage/recovery-status"
           grep -qx 'B2BREC_CRM_WRITES=0' "$stage/recovery-status"
       - name: Publish sanitized statuses to issue

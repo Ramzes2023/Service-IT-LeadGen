@@ -214,17 +214,7 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o UserKnownHostsFile="$stage/known_hosts" -o BatchMode=yes -o ConnectTimeout=15)
           rc=0
           ssh -T -i "$stage/id" "${opts[@]}" "$VPS_USER@$VPS_HOST" 'docker exec -i serviceit-b2b-vps-writer-1 python -B -' < "$stage/recovery-probe.py" > "$stage/recovery-status" 2>/dev/null || rc=$?
-          grep -E '^B2BREC_[A-Z0-9_]+=(YES|NO|0|[A-F0-9]{64}|[A-Z_]{1,60})
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          f="$RUNNER_TEMP/b2b-check/status"
-          summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64})$' "$f" 2>/dev/null | head -70 || true)"
-          [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
-          msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
-          gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true
- "$stage/recovery-status" || true
+          grep -E '^B2BREC_[A-Z0-9_]+=(YES|NO|0|[A-F0-9]{64}|[A-Z_]{1,60})$' "$stage/recovery-status" || true
           [[ "$rc" == 0 ]]
           grep -qx 'B2BREC_PREFLIGHT_PASSED=YES' "$stage/recovery-status"
           grep -qx 'B2BREC_PG_WRITES=0' "$stage/recovery-status"

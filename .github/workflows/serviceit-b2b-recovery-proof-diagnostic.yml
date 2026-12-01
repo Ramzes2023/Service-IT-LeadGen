@@ -1,0 +1,51 @@
+name: B2B recovery GitHub evidence diagnostic (read only)
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/serviceit-b2b-recovery-proof-diagnostic.yml
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  probe:
+    if: github.repository == 'Ramzes2023/Service-IT-LeadGen' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'b2b/readonly-4699964-github-proof-diagnostic'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe only known GitHub GET endpoints with matching token scopes
+        env:
+          GH_TOKEN: "${{ github.token }}"
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess
+          repo = 'repos/Ramzes2023/Service-IT-LeadGen/'
+          paths = [
+              ('MAIN', 'branches/main'),
+              ('RECOVERY_PR', 'pulls/693'),
+              ('GATE_PR', 'pulls/696'),
+              ('MERGE_PARENTS', 'git/commits/2dddfe139b2c219ff359125add1436780181e025'),
+              ('RECOVERY_CI_RUNS', 'actions/runs?head_sha=38e776b057557b7ca3d6a435ca7a90ebaec68143&event=pull_request&per_page=100'),
+              ('RECOVERY_CI_JOBS', 'actions/runs/46666251415/jobs?per_page=100'),
+              ('GATE_CI_RUNS', 'actions/runs?head_sha=d2e1711836c4f389522783a976a98fc085eef25e&event=pull_request&per_page=100'),
+              ('GATE_CI_JOBS', 'actions/runs/46750520186/jobs?per_page=100'),
+              ('PREFLIGHT_RUN', 'actions/runs/46752952193'),
+              ('PREFLIGHT_JOBS', 'actions/runs/46752952193/jobs?per_page=100'),
+              ('PREFLIGHT_LOGS', 'actions/jobs/143020725285/logs'),
+          ]
+          for name, path in paths:
+              try:
+                  result = subprocess.run(['gh','api',repo+path], capture_output=True, timeout=20)
+                  match = re.search(rb'HTTP\s+([1-5][0-9]{2})\b', result.stderr)
+                  status = match.group(1).decode('ascii') if match else 'UNKNOWN'
+                  valid = result.returncode == 0 and len(result.stdout) <= 8*1024*1024
+                  print(f'B2B_DIAG_{name}={"OK" if valid else "BLOCKED"} RC={result.returncode} HTTP={status} BYTES={len(result.stdout)}')
+                  if valid and name.endswith('_CI_RUNS'):
+                      data = json.loads(result.stdout)
+                      print(f'B2B_DIAG_{name}_COUNT={data.get("total_count", -1)}')
+              except subprocess.TimeoutExpired:
+                  print(f'B2B_DIAG_{name}=TIMEOUT')
+              except Exception:
+                  print(f'B2B_DIAG_{name}=UNCONFIRMED')
+          PY

@@ -22,6 +22,9 @@ CORE = "serviceit-leadgen-vps-coordinator-1"
 MODULE = "serviceit_b2b_moscow_geo.py"
 # Actual installed source attested by read-only run 46519107759.
 OLD_SOURCE_SHA = "c54d5225eb5c1262404d8610b4659fcff912ffa13d994bd8988f971151007fcf"
+# Exact identities independently attested in read-only run 46554551356.
+ATTESTED_IMAGE_ID = "sha256:c5e9ed92599364e5d9bc812239251292ed85cbae9a6bce5bef735ad54e116b68"
+ATTESTED_WRITER_ID = "1dacadbf488ed826e627838023b06418c9c3fed022748c0f6b7e46cf373713a4"
 GEO_FLAG = "SERVICEIT_B2B_MOSCOW_ONLY_ENABLED"
 CONTROLS = {
     "4677923": "MOSCOW", "4679263": "MOSCOW", "4677837": "OUTSIDE",
@@ -278,11 +281,18 @@ def require_empty_pending_queue(name):
          "B2B_PENDING_QUEUE_NONEMPTY_NO_SWAP")
 
 
+def require_attested_original(info):
+    need(info.get("Id") == ATTESTED_WRITER_ID
+         and info.get("Image") == ATTESTED_IMAGE_ID,
+         "B2B_ATTESTED_ORIGINAL_CHANGED")
+
+
 def promote(stage,run_id,file_sha):
     print("B2B_GEO_STAGE=SOURCE_INSPECT",flush=True)
     core=running(CORE)
     receiver=running(RECEIVER)
     old=running(WRITER)
+    require_attested_original(old)
     need(old["Config"]["User"]=="10001:10001"
          and old["HostConfig"]["NetworkMode"]=="host"
          and old["HostConfig"]["ReadonlyRootfs"] is True,

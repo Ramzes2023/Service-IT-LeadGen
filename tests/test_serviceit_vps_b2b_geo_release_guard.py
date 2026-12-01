@@ -121,3 +121,12 @@ def test_pending_gate_has_explicit_readonly_transaction(release, monkeypatch, rc
     assert "SET TRANSACTION READ ONLY" in code
     assert "SHOW transaction_read_only" in code
     assert code.index("con.transaction()") < code.index("SET TRANSACTION READ ONLY") < code.index("SELECT count(*)")
+
+
+@pytest.mark.parametrize("key", ["Id", "Image"])
+def test_attestation_identity_drift_blocks_before_build(release, key):
+    info = {"Id": release.ATTESTED_WRITER_ID, "Image": release.ATTESTED_IMAGE_ID}
+    release.require_attested_original(info)
+    info[key] = "changed"
+    with pytest.raises(release.Blocked, match="B2B_ATTESTED_ORIGINAL_CHANGED"):
+        release.require_attested_original(info)

@@ -100,3 +100,24 @@ def test_only_geo_file_and_no_receiver_restart(release):
     assert '"docker","rename",RECEIVER' not in source
     assert source.index("canary(candidate_id,env,WRITER)") < source.index('run(["docker","rename",WRITER,backup])')
     assert source.index("source_probe(candidate_id)") < source.index('run(["docker","rename",WRITER,backup])')
+
+
+@pytest.mark.parametrize("rc,stdout,allowed", [(0, "0\\n", True), (0, "1\\n", False),
+                                              (2, "0\\n", False), (0, "", False)])
+def test_pending_gate_has_explicit_readonly_transaction(release, monkeypatch, rc, stdout, allowed):
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=rc, stdout=stdout.replace("\\n", "\n"))
+    monkeypatch.setattr(release, "run", run)
+    if allowed:
+        release.require_empty_pending_queue("writer")
+    else:
+        with pytest.raises(release.Blocked, match="B2B_PENDING_QUEUE_NONEMPTY_NO_SWAP"):
+            release.require_empty_pending_queue("writer")
+    code = calls[0][-1]
+    compile(code, "<queue-probe>", "exec")
+    assert "with db(dict(os.environ)) as con, con.transaction():" in code
+    assert "SET TRANSACTION READ ONLY" in code
+    assert "SHOW transaction_read_only" in code
+    assert code.index("con.transaction()") < code.index("SET TRANSACTION READ ONLY") < code.index("SELECT count(*)")

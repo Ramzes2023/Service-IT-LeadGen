@@ -261,6 +261,23 @@ def main(argv):
         promote(stage,run_id,file_sha)
 
 
+def require_empty_pending_queue(name):
+    # db() uses autocommit. SET TRANSACTION outside an explicit transaction
+    # only warns and does not establish a read-only snapshot.
+    code = "\n".join((
+        "import os",
+        "from leadpilot.serviceit_vps_pg_queue import db",
+        "with db(dict(os.environ)) as con, con.transaction():",
+        "    con.execute('SET TRANSACTION READ ONLY')",
+        "    assert con.execute('SHOW transaction_read_only').fetchone()[0] == 'on'",
+        "    print(con.execute(\"SELECT count(*) FROM serviceit_vps_b2b_inbox WHERE state='PENDING'\").fetchone()[0])",
+    ))
+    backlog = run(["docker", "exec", name, "python", "-B", "-c", code],
+                  timeout=40, check=False)
+    need(backlog.returncode == 0 and backlog.stdout.strip() == "0",
+         "B2B_PENDING_QUEUE_NONEMPTY_NO_SWAP")
+
+
 def promote(stage,run_id,file_sha):
     print("B2B_GEO_STAGE=SOURCE_INSPECT",flush=True)
     core=running(CORE)
@@ -304,17 +321,7 @@ def promote(stage,run_id,file_sha):
     canary(candidate_id,env,WRITER)
     source_probe(candidate_id)
 
-    backlog=run(["docker","exec",WRITER,"python","-B","-c",
-                 "import os;"
-                 "from leadpilot.serviceit_vps_pg_queue import db;"
-                 "c=db(dict(os.environ));"
-                 "x=c.__enter__();"
-                 "x.execute('SET TRANSACTION READ ONLY');"
-                 "print(x.execute(\"SELECT count(*) FROM serviceit_vps_b2b_inbox "
-                 "WHERE state='PENDING'\").fetchone()[0]);"
-                 "c.__exit__(None,None,None)"],timeout=40,check=False)
-    need(backlog.returncode==0 and backlog.stdout.strip()=="0",
-         "B2B_PENDING_QUEUE_NONEMPTY_NO_SWAP")
+    require_empty_pending_queue(WRITER)
     backup=WRITER+"-pre-geo-"+run_id
     need(run(["docker","inspect","--type","container",backup],check=False).returncode!=0,
          "B2B_ROLLBACK_NAME_CONFLICT")

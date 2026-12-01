@@ -193,3 +193,111 @@ def test_original_b2b_official_page_krasnodar_performance(monkeypatch):
         "<div>Россия, Краснодарский край, г. Краснодар</div>"
         "<div>Организатор ООО Москва</div>")
     assert geo.check_public_procurement_location(notice, None) == "OUTSIDE"
+
+
+# Legacy public HTML shape observed in real B2B qualification notices:
+# a complete one-lot table, explicit parent heading on the lot, and a
+# full performance-address label. All IDs below are offline fixtures.
+LEGACY_PARENT_URL = "https://www.b2b-center.ru/market/qualification/tender-1234567/"
+LEGACY_CHILD_URL = "https://www.b2b-center.ru/market/crm-services/tender-1234568/"
+LEGACY_LABEL = "Адрес места поставки товара, проведения работ или оказания услуг:"
+LEGACY_NOTICE = {**NOTICE, "source_url": LEGACY_PARENT_URL}
+
+
+def _legacy_pages(*, count=1, child_count=1, child_parent="1234567",
+                  address="119049, Россия, г. Москва, ул. Примерная, д. 5",
+                  parent_org="ООО Пример", child_org="ООО Пример",
+                  linked=True, reciprocal=True, label=LEGACY_LABEL,
+                  extra_lot=False, extra_parent="", extra_child=""):
+    parent = (
+        '<html><head><title>Закупка № 1234567 '
+        + NOTICE["subject"] + '</title></head><body>'
+        + '<h1>Предварительный квалификационный отбор № 1234567 '
+        + NOTICE["subject"] + '</h1>'
+        + f'<ul><li>Все лоты - {count}</li></ul>'
+        + '<table><tr><td><table>'
+        + '<tr><td>Лоты:</td><td>'
+        + (f'<a href="{LEGACY_CHILD_URL}">Лот № 1</a>' if linked else 'Лот № 1')
+        + ' CRM услуги'
+        + (' <a href="/market/other/tender-1234569/">Лот № 2</a> Другие услуги' if extra_lot else '')
+        + '</td></tr><tr><td>Организатор:</td><td>' + parent_org
+        + '</td></tr></table></td></tr></table>'
+        + extra_parent + '</body></html>'
+    )
+    child = (
+        '<html><head><title>CRM услуги — Тендер № 1234568 — ' + child_org
+        + '</title></head><body>'
+        + f'<h1>Лот № 1 Предварительного квалификационного отбора № {child_parent}'
+        + '<br>CRM услуги</h1>'
+        + f'<ul><li>Все лоты - {child_count}</li></ul>'
+        + (f'<a href="{LEGACY_PARENT_URL}">Извещение</a>' if reciprocal else '')
+        + '<table><tr><td><table><tr><td>' + label + '</td><td>'
+        + address + '</td></tr></table></td></tr></table>'
+        + extra_child + '</body></html>'
+    )
+    return {LEGACY_PARENT_URL: parent, LEGACY_CHILD_URL: child}
+
+
+def _check_legacy(monkeypatch, **kwargs):
+    pages = _legacy_pages(**kwargs)
+    calls = []
+    monkeypatch.setattr(geo, "_robots", lambda client, url, allowed:
+                        calls.append(("robots", url)))
+    monkeypatch.setattr(geo, "_get", lambda client, url, allowed:
+                        calls.append(("get", url)) or pages[url])
+    return geo.check_public_procurement_location(LEGACY_NOTICE, None), calls
+
+
+def test_legacy_full_performance_label_does_not_consume_suffix_as_address():
+    assert geo.classify_location_lines([
+        LEGACY_LABEL, "119049, Россия, г. Москва, ул. Примерная, д. 5"
+    ]) == "MOSCOW"
+    assert geo.classify_location_lines([
+        LEGACY_LABEL, "Россия, Краснодарский край, г. Краснодар"
+    ]) == "OUTSIDE"
+
+
+def test_legacy_single_lot_requires_complete_bidirectional_proof(monkeypatch):
+    result, calls = _check_legacy(monkeypatch)
+    assert result == "MOSCOW"
+    assert calls == [
+        ("robots", LEGACY_PARENT_URL), ("get", LEGACY_PARENT_URL),
+        ("robots", LEGACY_CHILD_URL), ("get", LEGACY_CHILD_URL),
+    ]
+
+
+@pytest.mark.parametrize("kwargs,expected", [
+    ({"count": 2}, "UNKNOWN"),
+    ({"child_count": 2}, "UNKNOWN"),
+    ({"extra_lot": True}, "UNKNOWN"),
+    ({"linked": False}, "UNKNOWN"),
+    ({"reciprocal": False}, "UNKNOWN"),
+    ({"child_parent": "9999999"}, "UNKNOWN"),
+    ({"parent_org": "ООО Другая"}, "UNKNOWN"),
+    ({"child_org": "ООО Другая"}, "UNKNOWN"),
+    ({"address": "Россия, Краснодарский край, г. Краснодар"}, "OUTSIDE"),
+    ({"address": "г. Москва, Краснодарский край, г. Краснодар"}, "MIXED"),
+    ({"address": "дистанционно"}, "UNKNOWN"),
+    ({"address": "ул. Москва, д. 5"}, "UNKNOWN"),
+    ({"label": "Юридический адрес:"}, "UNKNOWN"),
+    ({"extra_parent": "<p>Место оказания услуг: дистанционно</p>"}, "UNKNOWN"),
+    ({"extra_child": "<p>Место оказания услуг: г. Казань</p>"}, "MIXED"),
+])
+def test_legacy_lot_never_approves_incomplete_or_conflicting_geography(
+        monkeypatch, kwargs, expected):
+    result, calls = _check_legacy(monkeypatch, **kwargs)
+    assert result == expected
+    assert len(calls) <= 4
+
+
+def test_legacy_lot_robots_denial_keeps_unknown(monkeypatch):
+    pages = _legacy_pages()
+    def robots(client, url, allowed):
+        if url == LEGACY_CHILD_URL:
+            raise geo.ResearchBlocked("RESEARCH_ROBOTS_DISALLOWED")
+    def get(client, url, allowed):
+        assert url == LEGACY_PARENT_URL
+        return pages[url]
+    monkeypatch.setattr(geo, "_robots", robots)
+    monkeypatch.setattr(geo, "_get", get)
+    assert geo.check_public_procurement_location(LEGACY_NOTICE, None) == "UNKNOWN"

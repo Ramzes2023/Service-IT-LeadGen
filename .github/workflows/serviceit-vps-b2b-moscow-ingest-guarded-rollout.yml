@@ -3,9 +3,10 @@ on:
   push:
     branches: [main]
     paths:
-      - .github/workflows/serviceit-vps-b2b-moscow-ingest-guarded-rollout.yml
       - ops/serviceit_vps_b2b_writer_geo_upgrade.py
       - leadpilot/serviceit_b2b_moscow_geo.py
+  issue_comment:
+    types: [created]
 permissions:
   contents: read
 concurrency:
@@ -13,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.repository == 'Ramzes2023/Service-IT-LeadGen' && github.actor == 'Ramzes2023'
+    if: github.event_name == 'push' && github.repository == 'Ramzes2023/Service-IT-LeadGen' && github.actor == 'Ramzes2023'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: serviceit-vps-readonly
@@ -81,3 +82,89 @@ jobs:
           grep -qx 'B2B_GEO_MOSCOW_ONLY_ENABLED=YES' "$stage/status"
           grep -qx 'B2B_GEO_ROLLBACK_SNAPSHOT=YES' "$stage/status"
           grep -qx 'B2B_GEO_CRM_WRITES_BY_INSTALLER=NO' "$stage/status"
+
+  recover-exact-4699964:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.repository == 'Ramzes2023/Service-IT-LeadGen' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'Ramzes2023' &&
+      github.event.issue.number == 314 &&
+      !github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, 'SERVICEIT_B2B_RECOVER_4699964 ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: serviceit-vps-readonly
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 38e776b057557b7ca3d6a435ca7a90ebaec68143
+          path: recovery-candidate
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Authenticate exact CI, production preflight and current public deadline
+        env:
+          GH_TOKEN: "${{ github.token }}"
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt --quiet
+          python -m ops.serviceit_b2b_geo_review_workflow_gate
+      - name: Stage and invoke only the pinned one-time recovery under existing host lock
+        shell: bash
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          VPS_HOST: "${{ vars.SERVICEIT_VPS_HOST }}"
+          VPS_USER: "${{ vars.SERVICEIT_VPS_DEPLOY_USER }}"
+          VPS_SSH_KEY: "${{ secrets.SERVICEIT_VPS_DEPLOY_SSH_KEY }}"
+          VPS_KNOWN_HOSTS: "${{ secrets.SERVICEIT_VPS_SSH_KNOWN_HOSTS }}"
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_RUN_ID" =~ ^[0-9]{7,16}$ ]]
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9.-]+$ && "$VPS_USER" =~ ^[a-z_][a-z0-9_-]{1,30}$ && "$VPS_USER" != root ]]
+          [[ -n "$VPS_SSH_KEY" && -n "$VPS_KNOWN_HOSTS" ]]
+          candidate=38e776b057557b7ca3d6a435ca7a90ebaec68143
+          [[ "$(git -C recovery-candidate rev-parse HEAD)" == "$candidate" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          mapfile -t proof < "$RUNNER_TEMP/b2b-recovery-proof"
+          [[ "${#proof[@]}" == 8 ]]
+          [[ "${proof[0]}" =~ ^[0-9]{7,16}$ && "${proof[1]}" =~ ^[0-9]{10}$ && "${proof[2]}" =~ ^[0-9]{10}$ ]]
+          [[ "${proof[3]}" =~ ^[a-f0-9]{64}$ && "${proof[4]}" =~ ^sha256:[a-f0-9]{64}$ ]]
+          for value in "${proof[@]:5}"; do [[ "$value" =~ ^[a-f0-9]{64}$ ]]; done
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" == "$GITHUB_SHA" ]]
+          stage="$RUNNER_TEMP/b2b-recovery-ssh"
+          install -d -m 0700 "$stage"
+          printf '%s\n' "$VPS_SSH_KEY" > "$stage/id"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$stage/hosts"
+          chmod 0600 "$stage/id" "$stage/hosts"
+          ssh-keygen -F "$VPS_HOST" -f "$stage/hosts" >/dev/null
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o UserKnownHostsFile="$stage/hosts" -o BatchMode=yes -o ConnectTimeout=15)
+          target="$VPS_USER@$VPS_HOST"
+          dest="serviceit/staging/b2b-recovery-$GITHUB_RUN_ID"
+          ssh -T -i "$stage/id" "${opts[@]}" "$target" "umask 077; mkdir -m 0700 '$dest'"
+          for name in serviceit_b2b_geo_review_release.py serviceit_b2b_geo_review_recovery.py serviceit_b2b_geo_review_snapshot.py; do
+            scp -i "$stage/id" "${opts[@]}" "recovery-candidate/ops/$name" "$target:$dest/"
+          done
+          controller=ops/serviceit_b2b_geo_review_host_gate.py
+          controller_sha="$(sha256sum "$controller" | cut -d ' ' -f1)"
+          [[ "$controller_sha" =~ ^[a-f0-9]{64}$ ]]
+          scp -i "$stage/id" "${opts[@]}" "$controller" "$target:$dest/host_gate.py"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/693" --jq .head.sha)" == "$candidate" ]]
+          args=()
+          for value in "${proof[@]}"; do args+=("'$value'"); done
+          rc=0
+          ssh -T -i "$stage/id" "${opts[@]}" "$target" "python3 '$dest/host_gate.py' SERVICEIT_B2B_RECOVER_4699964 '$candidate' '$GITHUB_RUN_ID' ${args[*]} '$controller_sha'" > "$stage/status" 2>/dev/null || rc=$?
+          grep -E '^B2BREC_(DURABLE_SNAPSHOT_SHA256|RECOVERY_APPLIED|HOST_GUARD)=[A-Z0-9_]+$' "$stage/status" || true
+          [[ "$rc" == 0 ]]
+          grep -qx 'B2BREC_RECOVERY_APPLIED=YES' "$stage/status"
+          grep -Eq '^B2BREC_DURABLE_SNAPSHOT_SHA256=[A-F0-9]{64}$' "$stage/status"

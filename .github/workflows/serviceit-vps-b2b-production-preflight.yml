@@ -140,7 +140,7 @@ jobs:
           out("COMPOSE_AVAILABLE",rc==0)
           print("B2BDEP_PREFLIGHT_DONE=YES")
           PY
-          grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64}) "$RUNNER_TEMP/b2b-check/status" | head -70
+          grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64})$' "$RUNNER_TEMP/b2b-check/status" | head -70
           grep -qx 'B2BDEP_PREFLIGHT_DONE=YES' "$RUNNER_TEMP/b2b-check/status"
           for check in IMAGE_ID_VALID IMAGE_ID_MATCH INSTALLED_SOURCE_MATCH IMAGE_SOURCE_MATCH ENV_RECONSTRUCTIBLE MOSCOW_STRICT MODE_LIVE ROUTERAI ISOLATION_MATCH RUNTIME_MATCH SECRETS_READONLY; do
             grep -qx "B2BDEP_WRITER_${check}=YES" "$RUNNER_TEMP/b2b-check/status"
@@ -151,23 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           f="$RUNNER_TEMP/b2b-check/status"
-          summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED)$' "$f" 2>/dev/null | head -70 || true)"
-          [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
-          msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
-          gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true
- "$RUNNER_TEMP/b2b-check/status" | head -70
-          grep -qx 'B2BDEP_PREFLIGHT_DONE=YES' "$RUNNER_TEMP/b2b-check/status"
-      - name: Publish sanitized statuses to issue
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          f="$RUNNER_TEMP/b2b-check/status"
-          summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64}) "$f" 2>/dev/null | head -70 || true)"
-          [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
-          msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
-          gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true
- "$f" 2>/dev/null | head -70 || true)"
+          summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64})$' "$f" 2>/dev/null | head -70 || true)"
           [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
           msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
           gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true

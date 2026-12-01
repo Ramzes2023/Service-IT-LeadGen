@@ -28,6 +28,15 @@ jobs:
       GH_TOKEN: "${{ github.token }}"
       REPO: "${{ github.repository }}"
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 868fb06e9543023dbcf3900c8a4ccb8f644ce7b3
+          path: recovery-candidate
       - name: Prepare pinned SSH
         shell: bash
         run: |
@@ -42,12 +51,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          geo_sha="$(sha256sum leadpilot/serviceit_b2b_moscow_geo.py | cut -d ' ' -f1)"
+          bridge_sha="$(sha256sum leadpilot/serviceit_vps_b2b_bridge.py | cut -d ' ' -f1)"
+          [[ "$geo_sha" =~ ^[a-f0-9]{64}$ && "$bridge_sha" =~ ^[a-f0-9]{64}$ ]]
           ssh -T -i "$RUNNER_TEMP/b2b-check/id" \
             -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/b2b-check/known_hosts" \
             -o BatchMode=yes -o ConnectTimeout=15 \
-            "$VPS_USER@$VPS_HOST" 'python3 -' > "$RUNNER_TEMP/b2b-check/status" <<'PY'
-          import subprocess, json, re
+            "$VPS_USER@$VPS_HOST" "python3 - '$geo_sha' '$bridge_sha'" > "$RUNNER_TEMP/b2b-check/status" <<'PY'
+          import subprocess, json, re, sys
           def call(*argv):
               try:
                   p=subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
@@ -59,7 +71,9 @@ jobs:
               print("B2BDEP_"+name+"="+("YES" if value is True else "NO" if value is False else "UNVERIFIED"))
           def writer_attestation(item, env):
               # Only compare values in memory. Emit fixed booleans/digests, never Env or inspect JSON.
-              old_sha="c54d5225eb5c1262404d8610b4659fcff912ffa13d994bd8988f971151007fcf"
+              old_sha, bridge_sha = sys.argv[1:3]
+              if not all(re.fullmatch(r"[a-f0-9]{64}", s) for s in (old_sha, bridge_sha)):
+                  raise SystemExit(2)
               image=item.get("Image","")
               cid=item.get("Id","")
               valid_image=bool(re.fullmatch(r"sha256:[a-f0-9]{64}",image))
@@ -77,6 +91,11 @@ jobs:
               out("WRITER_INSTALLED_SOURCE_MATCH",digest==old_sha)
               if re.fullmatch(r"[a-f0-9]{64}",digest):
                   print("B2BDEP_WRITER_SOURCE_SHA256="+digest.upper())
+              rc,raw=call("docker","exec","serviceit-b2b-vps-writer-1","sha256sum","/app/leadpilot/serviceit_vps_b2b_bridge.py")
+              bridge_digest=raw.split()[0] if rc==0 and raw.split() else ""
+              out("WRITER_BRIDGE_INSTALLED_MATCH",bridge_digest==bridge_sha)
+              if re.fullmatch(r"[a-f0-9]{64}",bridge_digest):
+                  print("B2BDEP_WRITER_BRIDGE_SHA256="+bridge_digest.upper())
               if identity:
                   code="import hashlib;from pathlib import Path;print(hashlib.sha256(Path('/app/leadpilot/serviceit_b2b_moscow_geo.py').read_bytes()).hexdigest())"
                   rc,raw=call("docker","run","--rm","--network","none","--user","10001:10001","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges","--entrypoint","python",image,"-B","-c",code)
@@ -84,6 +103,9 @@ jobs:
                   out("WRITER_IMAGE_SOURCE_MATCH",image_digest==old_sha)
                   if re.fullmatch(r"[a-f0-9]{64}",image_digest):
                       print("B2BDEP_WRITER_IMAGE_SOURCE_SHA256="+image_digest.upper())
+                  bridge_code="import hashlib;from pathlib import Path;print(hashlib.sha256(Path('/app/leadpilot/serviceit_vps_b2b_bridge.py').read_bytes()).hexdigest())"
+                  rc,raw=call("docker","run","--rm","--network","none","--user","10001:10001","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges","--entrypoint","python",image,"-B","-c",bridge_code)
+                  out("WRITER_BRIDGE_IMAGE_MATCH",rc==0 and raw.strip()==bridge_sha)
                   allowed=("SERVICEIT_PG_HOST","SERVICEIT_PG_PORT","SERVICEIT_PG_DB","SERVICEIT_PG_USER","SERVICEIT_PG_PASSWORD_FILE","SERVICEIT_VPS_B2B_RECEIVER_ENABLED","SERVICEIT_VPS_B2B_WRITER_ENABLED","SERVICEIT_VPS_B2B_GH_WRITERS_DISABLED_ACK","SERVICEIT_VPS_INTAKE_ENABLED","SERVICEIT_BITRIX_WEBHOOK_FILE","SERVICEIT_VPS_WRITER_MODE","SERVICEIT_VPS_CUTOVER_AUTHORIZED","SERVICEIT_VPS_OLD_GH_WRITERS_DISABLED_ACK","SERVICEIT_VPS_POLL_ENABLED","SERVICEIT_AI_PROVIDER","SERVICEIT_WORKER_MODEL_PRIVACY_APPROVED","SERVICEIT_ROUTERAI_PRIVACY_APPROVED","SERVICEIT_VPS_NATIVE_ACTIVATION_UTC","SERVICEIT_B2B_MOSCOW_ONLY_ENABLED")
                   rows=images[0].get("Config",{}).get("Env",[])
                   reconstructed=dict(x.split("=",1) for x in rows if isinstance(x,str) and "=" in x)
@@ -91,6 +113,7 @@ jobs:
                   out("WRITER_ENV_RECONSTRUCTIBLE",reconstructed==env and len(item.get("Config",{}).get("Env",[]))==len(env))
               else:
                   out("WRITER_IMAGE_SOURCE_MATCH",None)
+                  out("WRITER_BRIDGE_IMAGE_MATCH",None)
                   out("WRITER_ENV_RECONSTRUCTIBLE",None)
               out("WRITER_MOSCOW_STRICT",env.get("SERVICEIT_B2B_MOSCOW_ONLY_ENABLED")=="YES")
               out("WRITER_MODE_LIVE",env.get("SERVICEIT_VPS_WRITER_MODE")=="LIVE")
@@ -142,9 +165,70 @@ jobs:
           PY
           grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64})$' "$RUNNER_TEMP/b2b-check/status" | head -70
           grep -qx 'B2BDEP_PREFLIGHT_DONE=YES' "$RUNNER_TEMP/b2b-check/status"
-          for check in IMAGE_ID_VALID IMAGE_ID_MATCH INSTALLED_SOURCE_MATCH IMAGE_SOURCE_MATCH ENV_RECONSTRUCTIBLE MOSCOW_STRICT MODE_LIVE ROUTERAI ISOLATION_MATCH RUNTIME_MATCH SECRETS_READONLY; do
+          for check in IMAGE_ID_VALID IMAGE_ID_MATCH INSTALLED_SOURCE_MATCH IMAGE_SOURCE_MATCH BRIDGE_INSTALLED_MATCH BRIDGE_IMAGE_MATCH ENV_RECONSTRUCTIBLE MOSCOW_STRICT MODE_LIVE ROUTERAI ISOLATION_MATCH RUNTIME_MATCH SECRETS_READONLY; do
             grep -qx "B2BDEP_WRITER_${check}=YES" "$RUNNER_TEMP/b2b-check/status"
           done
+      - name: Exact candidate recovery preflight only (no state changes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git -C recovery-candidate rev-parse HEAD)" == 868fb06e9543023dbcf3900c8a4ccb8f644ce7b3 ]]
+          stage="$RUNNER_TEMP/b2b-check"
+          python - <<'PY' > "$stage/recovery-probe.py"
+          from pathlib import Path
+          code=Path("recovery-candidate/ops/serviceit_b2b_geo_review_recovery.py").read_text("utf-8")
+          compile(code,"candidate.py","exec")
+          print("import os, httpx, types")
+          print("from leadpilot.serviceit_vps_pg_queue import db, secret_file")
+          print("from leadpilot.bitrix_metadata_audit import validate_webhook")
+          print("candidate=types.ModuleType('recovery_candidate')")
+          print("exec(compile("+repr(code)+",'candidate.py','exec'),candidate.__dict__)")
+          print("""
+          try:
+              env=dict(os.environ)
+              webhook=secret_file(env,"SERVICEIT_BITRIX_WEBHOOK")
+              base=validate_webhook(webhook).rstrip("/")
+              allowed_posts={base+"/crm.item.get.json",base+"/crm.item.list.json"}
+              def read_only_request(request):
+                  if request.method=="POST":
+                      if str(request.url) not in allowed_posts:
+                          raise RuntimeError("NON_READONLY_POST_BLOCKED")
+                  elif request.method not in ("GET","HEAD"):
+                      raise RuntimeError("NON_READONLY_HTTP_BLOCKED")
+              with db(env) as con:
+                  con.execute("SET default_transaction_read_only = on")
+                  if con.execute("SHOW default_transaction_read_only").fetchone()!=("on",):
+                      raise RuntimeError("SESSION_NOT_READONLY")
+                  with httpx.Client(trust_env=False,follow_redirects=False,timeout=15,event_hooks={"request":[read_only_request]}) as client:
+                      fingerprint=candidate.preflight(con,client,webhook,env)
+              print("B2BREC_PREFLIGHT_FINGERPRINT="+fingerprint.upper())
+              print("B2BREC_PREFLIGHT_PASSED=YES")
+              print("B2BREC_PG_WRITES=0")
+              print("B2BREC_CRM_WRITES=0")
+          except Exception as exc:
+              print("B2BREC_PREFLIGHT_PASSED=NO")
+              print("B2BREC_ERROR_TYPE="+type(exc).__name__.upper())
+              raise SystemExit(2) from None
+          """)
+          PY
+          opts=(-o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o UserKnownHostsFile="$stage/known_hosts" -o BatchMode=yes -o ConnectTimeout=15)
+          rc=0
+          ssh -T -i "$stage/id" "${opts[@]}" "$VPS_USER@$VPS_HOST" 'docker exec -i serviceit-b2b-vps-writer-1 python -B -' < "$stage/recovery-probe.py" > "$stage/recovery-status" 2>/dev/null || rc=$?
+          grep -E '^B2BREC_[A-Z0-9_]+=(YES|NO|0|[A-F0-9]{64}|[A-Z_]{1,60})
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/b2b-check/status"
+          summary="$(grep -E '^B2BDEP_[A-Z0-9_]+=(YES|NO|UNVERIFIED|[A-F0-9]{64})$' "$f" 2>/dev/null | head -70 || true)"
+          [[ -n "$summary" ]] || summary="B2BDEP_PREFLIGHT_DONE=UNVERIFIED"
+          msg="$(printf 'B2B deployment compatibility, READ ONLY:\n\n%s\n\nRun https://github.com/%s/actions/runs/%s\n\nNo container changes, no key values or paths exposed, CRM writes=0.' "$summary" "$REPO" "$GITHUB_RUN_ID")"
+          gh api "repos/$REPO/issues/314/comments" -X POST --raw-field "body=$msg" >/dev/null || true
+ "$stage/recovery-status" || true
+          [[ "$rc" == 0 ]]
+          grep -qx 'B2BREC_PREFLIGHT_PASSED=YES' "$stage/recovery-status"
+          grep -qx 'B2BREC_PG_WRITES=0' "$stage/recovery-status"
+          grep -qx 'B2BREC_CRM_WRITES=0' "$stage/recovery-status"
       - name: Publish sanitized statuses to issue
         if: always()
         shell: bash

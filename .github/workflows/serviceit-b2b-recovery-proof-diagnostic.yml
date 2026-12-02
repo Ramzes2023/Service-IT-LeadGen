@@ -1,0 +1,120 @@
+name: B2B recovery GitHub evidence diagnostic (read only)
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/serviceit-b2b-recovery-proof-diagnostic.yml
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  probe:
+    if: github.repository == 'Ramzes2023/Service-IT-LeadGen' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'b2b/readonly-4699964-github-proof-diagnostic'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '2877f2ec66f7f4bf7e3e0af6bdf31c3a20d6a3ac'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt --quiet
+      - name: Replay historical read-only gate and isolate public source stages
+        env:
+          GH_TOKEN: "${{ github.token }}"
+        run: |
+          python - <<'PY'
+          import re
+          from ops import serviceit_b2b_geo_review_workflow_gate as g
+          from leadpilot import serviceit_public_evidence_research as p
+          import httpx
+
+          def code(exc):
+              if isinstance(exc, (g.Blocked, p.ResearchBlocked)):
+                  value = str(exc)
+                  if re.fullmatch(r"[A-Z0-9_]{1,80}", value):
+                      return value
+              return type(exc).__name__
+
+          def probe(name, fn):
+              try:
+                  result = fn()
+                  print("B2B_DIAG_" + name + "=OK", flush=True)
+                  return True, result
+              except Exception as exc:
+                  print("B2B_DIAG_" + name + "=" + code(exc), flush=True)
+                  return False, None
+
+          # Historical replay only: no proof file, host access, deployment or
+          # release command. The real gate is unchanged and keeps its freshness limit.
+          print("B2B_DIAG_HISTORICAL_ONLY=YES", flush=True)
+          original_get = g.get
+          def traced_get(path, **kw):
+              label = re.sub(r"[^A-Za-z0-9]+", "_", path.split("?")[0]).upper()
+              try:
+                  result = original_get(path, **kw)
+              except Exception as exc:
+                  print("B2B_DIAG_GET_" + label + "=" + code(exc), flush=True)
+                  raise
+              print("B2B_DIAG_GET_" + label + "=OK", flush=True)
+              return result
+          g.get = traced_get
+          # A historical preflight is intentionally stale. Do not generate any
+          # release evidence; replay structural checks only.
+          g.fresh = lambda now, timestamp: None
+          event = {"action":"created","sender":{"login":"Ramzes2023"},
+                   "comment":{"body":g.COMMAND+" 46794703047","user":{"login":"Ramzes2023"}},
+                   "issue":{"number":314}}
+          probe("COLLECT_HISTORICAL", lambda: g.collect(event, "2877f2ec66f7f4bf7e3e0af6bdf31c3a20d6a3ac"))
+          with httpx.Client(trust_env=False, follow_redirects=False) as client:
+              ok, _ = probe("PUBLIC_ROBOTS", lambda: p._robots(client, g.PUBLIC_URL, {"b2b-center.ru"}))
+              if ok:
+                  ok, raw = probe("PUBLIC_PAGE", lambda: p._get(client, g.PUBLIC_URL, {"b2b-center.ru"}))
+                  if ok:
+                      parser = p.VisibleText()
+                      parser.feed(raw)
+                      probe("PUBLIC_EXACT_FIELDS", lambda: g.active_text(parser.parts))
+          # Exercise the entrypoint without writing a real proof, with a
+          # fixture event and a memory-only output sink. The real historical
+          # collect above is independent; no release command is dispatched.
+          import io, json, os, tempfile, contextlib
+          from pathlib import Path
+          from unittest.mock import patch
+          original_collect = g.collect
+          with tempfile.TemporaryDirectory() as temp:
+              event_path = Path(temp) / "fixture-event.json"
+              event_path.write_text(json.dumps(event), encoding="utf-8")
+              fixture = ["46794703047", "1796178246", "1796178250",
+                         "a"*64, "sha256:"+"b"*64, "c"*64, "d"*64, "e"*64]
+              captured = io.StringIO()
+              sink = io.StringIO()
+              real_open = Path.open
+              def fixture_open(path, *args, **kwargs):
+                  if path.name == "b2b-recovery-proof":
+                      assert path.parent == Path(temp)
+                      return contextlib.nullcontext(sink)
+                  return real_open(path, *args, **kwargs)
+              env = {"GITHUB_RUN_ATTEMPT":"1",
+                     "GITHUB_SHA":"2877f2ec66f7f4bf7e3e0af6bdf31c3a20d6a3ac",
+                     "GITHUB_EVENT_PATH":str(event_path), "RUNNER_TEMP":temp}
+              with patch.dict(os.environ, env), patch.object(g, "collect", return_value=fixture), patch.object(Path, "open", fixture_open), contextlib.redirect_stdout(captured):
+                  try:
+                      g.main()
+                      ok = captured.getvalue().strip() == "B2BREC_AUTHENTIC_PROOF=YES"
+                      ok = ok and sink.getvalue().splitlines() == fixture
+                  except SystemExit:
+                      ok = False
+              print("B2B_DIAG_ENTRYPOINT_FIXTURE=" + ("OK" if ok else "BLOCKED"), flush=True)
+              print("B2B_DIAG_PROOF_FILE_ABSENT=" + ("YES" if not (Path(temp)/"b2b-recovery-proof").exists() else "NO"), flush=True)
+          # Check the real freshness arithmetic at the previous release instant
+          # with historical timestamps, never as current release authorization.
+          from datetime import datetime
+          now = int(datetime.fromisoformat("2026-12-02T02:25:20+00:00").timestamp())
+          end = int(datetime.fromisoformat("2026-12-02T02:24:06+00:00").timestamp())
+          print("B2B_DIAG_HISTORICAL_AGE_SECONDS=" + str(now-end), flush=True)
+          print("B2B_DIAG_DEADLINE_MARGIN_SECONDS=" + str(g.DEADLINE-now), flush=True)
+          print("B2B_DIAG_PRODUCTION_WRITES=0", flush=True)
+          PY

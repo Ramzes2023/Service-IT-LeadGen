@@ -13,7 +13,7 @@ import urllib.request
 REPO = "Ramzes2023/Service-IT-LeadGen"
 BASE = "a928b55bca1467ac91c0c90ded804e54241cb3bc"
 ORIGINAL_GATE_MERGE = "2dddfe139b2c219ff359125add1436780181e025"
-LOG_FIX_PR = 0  # Pinned after the draft PR is created.
+LOG_FIX_PR = 698
 MAX_LOG_BYTES = 8 * 1024 * 1024
 CANDIDATE = "38e776b057557b7ca3d6a435ca7a90ebaec68143"
 PREFLIGHT = ".github/workflows/serviceit-vps-b2b-production-preflight.yml"

@@ -19,6 +19,9 @@ TARGETS = (
     4699964,
     # Authenticated Dec 1-2 mail: five live intake candidates plus non-IT control.
     4702375, 4703105, 4702226, 4705333, 4704932, 4695282,
+    # Authenticated Dec 2 afternoon mail, including market-study control.
+    58011, 4705789, 4705478, 4705519,
+    4706462, 4704185, 4706517, 4706417, 4706373, 4706202, 4705955,
 )
 STATES = frozenset(("ABSENT", "PENDING", "POST_UNCERTAIN", "VERIFIED", "EXISTING",
                     "REVIEW", "RESERVED", "WRITE_INTENT", "NO_CHANGE", "CONFLICT",

@@ -356,7 +356,9 @@ function classifyServices_(title) {
     "IT_SUPPORT": new RegExp(
       "(?<!" + WORD + ")(?:ит|it)[\\s-]*(?:аутсорс" + suffix + "|поддержк" + suffix + "|обслуживан" + suffix + "|инфраструктур" + suffix + ")" +
       "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:поддержк" + suffix + "|обслуживан" + suffix + ").{0,80}(?:сервер" + suffix + "|сетев" + suffix + "|компьютер" + suffix + "|информационн" + suffix + "\\s+систем" + suffix + "|(?:ит|it)[\\s-]*инфраструктур" + suffix + ")" +
-      "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:обслуживан" + suffix + "|поддержк" + suffix + ")\\s+(?:баз" + suffix + "\\s+данн" + suffix + "|субд)",
+      "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:обслуживан" + suffix + "|поддержк" + suffix + ")\\s+(?:баз" + suffix + "\\s+данн" + suffix + "|субд)" +
+      "|(?<!" + WORD + ")(?:сервисн" + suffix + "\\s*(?:\\(\\s*покопийн" + suffix + "\\s*\\)\\s*)?|покопийн" + suffix + "\\s+)обслуживан" + suffix + "\\s+печатающ" + suffix + "\\s+оборудован" + suffix +
+      "|(?<!" + WORD + ")разв[её]ртывани" + suffix + "\\s+и\\s+поддержк" + suffix + "\\s+программ" + suffix + "\\s+обеспечен" + suffix + "\\s+cdp[\\s-]*платформ" + suffix,
       "iu"
     ),
     "CRM": new RegExp("битрикс[\\s-]*24|(?<!" + WORD + ")(?:crm|срм)(?!" + WORD + ")|amocrm", "iu"),
@@ -372,7 +374,9 @@ function classifyServices_(title) {
       "сервер" + suffix + "|сетев" + suffix + "\\s+оборудован" + suffix +
       "|коммутатор" + suffix + "|маршрутизатор" + suffix + "|ноутбук" + suffix +
       "|компьютер" + suffix + "|рабоч" + suffix + "\\s+станци" + suffix +
-      "|монитор(?:ы|ов|ам|ами|е|а)?",
+      "|монитор(?:ы|ов|ам|ами|е|а)?" +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+(?:ит|it)[\\s-]*оборудован" + suffix +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+систем" + suffix + "\\s+ленточн" + suffix + "\\s+хранени" + suffix + "\\s+данн" + suffix,
       "iu"
     ),
     "CLOUD": new RegExp(

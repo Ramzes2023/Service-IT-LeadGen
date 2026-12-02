@@ -78,7 +78,7 @@ jobs:
                           print('B2B_DIAG_LOG_STORAGE_HTTP=' + str(response.status))
                           data = response.read(8*1024*1024 + 1)
                           print('B2B_DIAG_LOG_STORAGE_BYTES=' + str(len(data)))
-                          valid = len(data) <= 8*1024*1024 and bool(re.search(rb'(?m)^\d{4}-\d\d-\d\dT[^ ]+Z B2BREC_PREFLIGHT_PASSED=YES\r?, data))
+                          valid = len(data) <= 8*1024*1024 and any(line.endswith(b' B2BREC_PREFLIGHT_PASSED=YES') for line in data.splitlines())
                           print('B2B_DIAG_LOG_MARKER=' + ('YES' if valid else 'NO'))
                   except urllib.error.HTTPError as storage_error:
                       print('B2B_DIAG_LOG_STORAGE_HTTP=' + str(storage_error.code))

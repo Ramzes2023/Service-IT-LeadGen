@@ -1,4 +1,7 @@
+import io
 import unittest
+from unittest.mock import patch, MagicMock
+import urllib.error
 
 from ops import serviceit_b2b_geo_review_workflow_gate as g
 
@@ -53,3 +56,74 @@ class WorkflowEvidenceTests(unittest.TestCase):
             bad.append("Статус Идёт приём заявок")
             with self.assertRaises(g.Blocked):
                 g.active_text(bad)
+
+
+class LogDownloadTests(unittest.TestCase):
+    path = "actions/jobs/123456789012/logs"
+
+    def response(self, data=b"actual log", status=200):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status = status
+        response.read.return_value = data
+        return response
+
+    def redirect(self, url, code=302):
+        return urllib.error.HTTPError(
+            "https://api.github.com/logs", code, "redirect",
+            {"Location": url}, io.BytesIO(b""))
+
+    @patch.dict("os.environ", {"GH_TOKEN": "fixture-token"})
+    @patch.object(g.urllib.request, "build_opener")
+    def test_signed_storage_get_never_receives_token(self, builder):
+        opener = builder.return_value
+        opener.open.side_effect = [
+            self.redirect("https://storage.example/log?signed=fixture"),
+            self.response()]
+        self.assertEqual(g.get(self.path, raw=True), "actual log")
+        first, second = [call.args[0] for call in opener.open.call_args_list]
+        self.assertEqual(first.full_url, "https://api.github.com/repos/" + g.REPO + "/" + self.path)
+        self.assertEqual(first.get_header("Authorization"), "Bearer fixture-token")
+        self.assertFalse(second.has_header("Authorization"))
+        self.assertFalse(second.has_header("Cookie"))
+        self.assertEqual(second.full_url, "https://storage.example/log?signed=fixture")
+
+    @patch.dict("os.environ", {"GH_TOKEN": "fixture-token"})
+    @patch.object(g.urllib.request, "build_opener")
+    def test_invalid_redirects_and_http_errors_stop(self, builder):
+        for url, code in (("http://storage.example/log", 302),
+                          ("https://user@storage.example/log", 302),
+                          ("https://storage.example:444/log", 302),
+                          ("https://storage.example/log", 403),
+                          ("https://storage.example/log", 307)):
+            opener = builder.return_value
+            opener.reset_mock()
+            opener.open.side_effect = self.redirect(url, code)
+            with self.assertRaises(g.Blocked):
+                g.fetch_job_log(self.path)
+            self.assertEqual(opener.open.call_count, 1)
+
+    @patch.dict("os.environ", {"GH_TOKEN": "fixture-token"})
+    @patch.object(g.urllib.request, "build_opener")
+    def test_direct_and_bounded_reads(self, builder):
+        opener = builder.return_value
+        opener.open.side_effect = None
+        response = self.response()
+        opener.open.return_value = response
+        self.assertEqual(g.fetch_job_log(self.path), "actual log")
+        response.read.assert_called_once_with(g.MAX_LOG_BYTES + 1)
+        for data in (b"", b"x" * (g.MAX_LOG_BYTES+1), b"\xff"):
+            opener.open.return_value = self.response(data)
+            with self.assertRaises(g.Blocked):
+                g.fetch_job_log(self.path)
+
+    @patch.dict("os.environ", {"GH_TOKEN": "fixture-token"})
+    @patch.object(g.urllib.request, "build_opener")
+    def test_second_redirect_never_followed_or_disclosed(self, builder):
+        opener = builder.return_value
+        opener.open.side_effect = [
+            self.redirect("https://storage.example/log?signed=fixture"),
+            self.redirect("https://another.example/secret")]
+        with self.assertRaisesRegex(g.Blocked, "^GITHUB_LOG_DOWNLOAD_UNCONFIRMED$"):
+            g.fetch_job_log(self.path)
+        self.assertEqual(opener.open.call_count, 2)

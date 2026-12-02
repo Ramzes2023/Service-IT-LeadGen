@@ -77,5 +77,44 @@ jobs:
                       parser = p.VisibleText()
                       parser.feed(raw)
                       probe("PUBLIC_EXACT_FIELDS", lambda: g.active_text(parser.parts))
+          # Exercise the entrypoint without writing a real proof, with a
+          # fixture event and a memory-only output sink. The real historical
+          # collect above is independent; no release command is dispatched.
+          import io, json, os, tempfile, contextlib
+          from pathlib import Path
+          from unittest.mock import patch
+          original_collect = g.collect
+          with tempfile.TemporaryDirectory() as temp:
+              event_path = Path(temp) / "fixture-event.json"
+              event_path.write_text(json.dumps(event), encoding="utf-8")
+              fixture = ["46794703047", "1796178246", "1796178250",
+                         "a"*64, "sha256:"+"b"*64, "c"*64, "d"*64, "e"*64]
+              captured = io.StringIO()
+              sink = io.StringIO()
+              real_open = Path.open
+              def fixture_open(path, *args, **kwargs):
+                  if path.name == "b2b-recovery-proof":
+                      assert path.parent == Path(temp)
+                      return contextlib.nullcontext(sink)
+                  return real_open(path, *args, **kwargs)
+              env = {"GITHUB_RUN_ATTEMPT":"1",
+                     "GITHUB_SHA":"2877f2ec66f7f4bf7e3e0af6bdf31c3a20d6a3ac",
+                     "GITHUB_EVENT_PATH":str(event_path), "RUNNER_TEMP":temp}
+              with patch.dict(os.environ, env), patch.object(g, "collect", return_value=fixture), patch.object(Path, "open", fixture_open), contextlib.redirect_stdout(captured):
+                  try:
+                      g.main()
+                      ok = captured.getvalue().strip() == "B2BREC_AUTHENTIC_PROOF=YES"
+                      ok = ok and sink.getvalue().splitlines() == fixture
+                  except SystemExit:
+                      ok = False
+              print("B2B_DIAG_ENTRYPOINT_FIXTURE=" + ("OK" if ok else "BLOCKED"), flush=True)
+              print("B2B_DIAG_PROOF_FILE_ABSENT=" + ("YES" if not (Path(temp)/"b2b-recovery-proof").exists() else "NO"), flush=True)
+          # Check the real freshness arithmetic at the previous release instant
+          # with historical timestamps, never as current release authorization.
+          from datetime import datetime
+          now = int(datetime.fromisoformat("2026-12-02T02:25:20+00:00").timestamp())
+          end = int(datetime.fromisoformat("2026-12-02T02:24:06+00:00").timestamp())
+          print("B2B_DIAG_HISTORICAL_AGE_SECONDS=" + str(now-end), flush=True)
+          print("B2B_DIAG_DEADLINE_MARGIN_SECONDS=" + str(g.DEADLINE-now), flush=True)
           print("B2B_DIAG_PRODUCTION_WRITES=0", flush=True)
           PY

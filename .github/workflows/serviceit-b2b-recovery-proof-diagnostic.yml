@@ -48,4 +48,42 @@ jobs:
                   print(f'B2B_DIAG_{name}=TIMEOUT')
               except Exception:
                   print(f'B2B_DIAG_{name}=UNCONFIRMED')
+
+          # GitHub documents a 302 to a short-lived log URL. Do not send the
+          # GitHub token to the redirected host; never print the signed URL.
+          import os, urllib.request, urllib.error, urllib.parse
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect)
+          endpoint = 'https://api.github.com/' + repo + 'actions/jobs/143020725285/logs'
+          request = urllib.request.Request(endpoint, headers={
+              'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'serviceit-readonly-proof-diagnostic',
+          })
+          try:
+              with opener.open(request, timeout=20) as response:
+                  print('B2B_DIAG_LOG_API_HTTP=' + str(response.status))
+                  data = response.read(8*1024*1024 + 1)
+                  print('B2B_DIAG_LOG_DIRECT_BYTES=' + str(len(data)))
+          except urllib.error.HTTPError as error:
+              print('B2B_DIAG_LOG_API_HTTP=' + str(error.code))
+              location = error.headers.get('Location', '')
+              parsed = urllib.parse.urlsplit(location)
+              if error.code == 302 and parsed.scheme == 'https' and parsed.hostname and not parsed.username and not parsed.password:
+                  try:
+                      with opener.open(urllib.request.Request(location, headers={'User-Agent':'serviceit-readonly-proof-diagnostic'}), timeout=20) as response:
+                          print('B2B_DIAG_LOG_STORAGE_HTTP=' + str(response.status))
+                          data = response.read(8*1024*1024 + 1)
+                          print('B2B_DIAG_LOG_STORAGE_BYTES=' + str(len(data)))
+                          valid = len(data) <= 8*1024*1024 and bool(re.search(rb'(?m)^\d{4}-\d\d-\d\dT[^ ]+Z B2BREC_PREFLIGHT_PASSED=YES\r?, data))
+                          print('B2B_DIAG_LOG_MARKER=' + ('YES' if valid else 'NO'))
+                  except urllib.error.HTTPError as storage_error:
+                      print('B2B_DIAG_LOG_STORAGE_HTTP=' + str(storage_error.code))
+                  except Exception as storage_error:
+                      print('B2B_DIAG_LOG_STORAGE_ERROR=' + type(storage_error).__name__)
+          except Exception as error:
+              print('B2B_DIAG_LOG_API_ERROR=' + type(error).__name__)
           PY

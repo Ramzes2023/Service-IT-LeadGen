@@ -6,9 +6,15 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 REPO = "Ramzes2023/Service-IT-LeadGen"
 BASE = "a928b55bca1467ac91c0c90ded804e54241cb3bc"
+ORIGINAL_GATE_MERGE = "2dddfe139b2c219ff359125add1436780181e025"
+LOG_FIX_PR = 0  # Pinned after the draft PR is created.
+MAX_LOG_BYTES = 8 * 1024 * 1024
 CANDIDATE = "38e776b057557b7ca3d6a435ca7a90ebaec68143"
 PREFLIGHT = ".github/workflows/serviceit-vps-b2b-production-preflight.yml"
 TESTS = ".github/workflows/tests.yml"
@@ -106,13 +112,65 @@ def public_active():
     return int(time.time())
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def read_log_response(response):
+    require(response.status == 200, "GITHUB_LOG_HTTP_UNCONFIRMED")
+    data = response.read(MAX_LOG_BYTES + 1)
+    require(0 < len(data) <= MAX_LOG_BYTES, "GITHUB_LOG_SIZE_INVALID")
+    return data.decode("utf-8")
+
+
+def fetch_job_log(path):
+    # The GitHub API supplies a short-lived signed storage URL. Only the API
+    # receives the token; the second request has no auth header or cookies.
+    require(re.fullmatch(r"actions/jobs/[0-9]+/logs", path),
+            "GITHUB_LOG_PATH_INVALID")
+    token = os.environ.get("GH_TOKEN")
+    require(bool(token), "GITHUB_LOG_TOKEN_MISSING")
+    opener = urllib.request.build_opener(NoRedirect)
+    request = urllib.request.Request(
+        "https://api.github.com/repos/" + REPO + "/" + path,
+        headers={"Authorization": "Bearer " + token,
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28",
+                 "User-Agent": "serviceit-b2b-proof-gate"})
+    try:
+        try:
+            with opener.open(request, timeout=20) as response:
+                return read_log_response(response)
+        except urllib.error.HTTPError as error:
+            with error:
+                require(error.code == 302, "GITHUB_LOG_API_HTTP_UNCONFIRMED")
+                location = error.headers.get("Location", "")
+            parsed = urllib.parse.urlsplit(location)
+            require(parsed.scheme == "https" and bool(parsed.hostname)
+                    and parsed.username is None and parsed.password is None
+                    and parsed.port in (None, 443) and not parsed.fragment,
+                    "GITHUB_LOG_REDIRECT_INVALID")
+            storage_request = urllib.request.Request(
+                location, headers={"User-Agent": "serviceit-b2b-proof-gate"})
+            with opener.open(storage_request, timeout=20) as response:
+                return read_log_response(response)
+    except Blocked:
+        raise
+    except Exception:
+        # Never disclose a token, signed URL or response body in logs.
+        raise Blocked("GITHUB_LOG_DOWNLOAD_UNCONFIRMED") from None
+
+
 def get(path, *, raw=False):
+    if raw:
+        return fetch_job_log(path)
     result = subprocess.run(["gh", "api", "repos/" + REPO + "/" + path],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=45, check=False)
     require(result.returncode == 0 and len(result.stdout) <= 8 * 1024 * 1024,
             "GITHUB_READ_UNCONFIRMED")
-    return result.stdout.decode("utf-8") if raw else json.loads(result.stdout)
+    return json.loads(result.stdout)
 
 
 def exact_ci(sha):
@@ -145,13 +203,24 @@ def collect(event, main):
     rec, gate = get("pulls/693"), get("pulls/696")
     require(rec["head"]["sha"] == CANDIDATE and rec["state"] == "open",
             "RECOVERY_CANDIDATE_DRIFT")
-    require(gate.get("merged") is True and gate.get("merge_commit_sha") == main
-            and gate["base"]["ref"] == "main", "CONTROLLER_NOT_EXACT_MERGED_HEAD")
+    require(gate.get("merged") is True and gate.get("merge_commit_sha") == ORIGINAL_GATE_MERGE
+            and gate["base"]["ref"] == "main", "ORIGINAL_CONTROLLER_MERGE_DRIFT")
     head = gate["head"]["sha"]
+    parents = get("git/commits/" + ORIGINAL_GATE_MERGE)["parents"]
+    require([p["sha"] for p in parents] == [BASE, head], "ORIGINAL_MERGED_BASE_OR_HEAD_DRIFT")
+    require(LOG_FIX_PR > 0, "LOG_FIX_PR_UNPINNED")
+    fix = get("pulls/" + str(LOG_FIX_PR))
+    require(fix.get("merged") is True and fix.get("merge_commit_sha") == main
+            and fix["base"]["ref"] == "main"
+            and fix["head"]["repo"]["full_name"] == REPO,
+            "CONTROLLER_NOT_EXACT_MERGED_HEAD")
+    fix_head = fix["head"]["sha"]
     parents = get("git/commits/" + main)["parents"]
-    require([p["sha"] for p in parents] == [BASE, head], "MERGED_BASE_OR_HEAD_DRIFT")
+    require([p["sha"] for p in parents] == [ORIGINAL_GATE_MERGE, fix_head],
+            "MERGED_BASE_OR_HEAD_DRIFT")
     exact_ci(CANDIDATE)
     exact_ci(head)
+    exact_ci(fix_head)
     run = get("actions/runs/" + preflight_id)
     require(run.get("path") == PREFLIGHT and run.get("event") == "issue_comment"
             and run.get("head_sha") == main

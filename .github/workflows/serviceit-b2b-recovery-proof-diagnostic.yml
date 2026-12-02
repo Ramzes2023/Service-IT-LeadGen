@@ -12,78 +12,70 @@ jobs:
   probe:
     if: github.repository == 'Ramzes2023/Service-IT-LeadGen' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'b2b/readonly-4699964-github-proof-diagnostic'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
-      - name: Probe only known GitHub GET endpoints with matching token scopes
+      - uses: actions/checkout@v4
+        with:
+          ref: '2877f2ec66f7f4bf7e3e0af6bdf31c3a20d6a3ac'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt --quiet
+      - name: Replay historical read-only gate and isolate public source stages
         env:
           GH_TOKEN: "${{ github.token }}"
         run: |
-          python3 - <<'PY'
-          import json, re, subprocess
-          repo = 'repos/Ramzes2023/Service-IT-LeadGen/'
-          paths = [
-              ('MAIN', 'branches/main'),
-              ('RECOVERY_PR', 'pulls/693'),
-              ('GATE_PR', 'pulls/696'),
-              ('MERGE_PARENTS', 'git/commits/2dddfe139b2c219ff359125add1436780181e025'),
-              ('RECOVERY_CI_RUNS', 'actions/runs?head_sha=38e776b057557b7ca3d6a435ca7a90ebaec68143&event=pull_request&per_page=100'),
-              ('RECOVERY_CI_JOBS', 'actions/runs/46666251415/jobs?per_page=100'),
-              ('GATE_CI_RUNS', 'actions/runs?head_sha=d2e1711836c4f389522783a976a98fc085eef25e&event=pull_request&per_page=100'),
-              ('GATE_CI_JOBS', 'actions/runs/46750520186/jobs?per_page=100'),
-              ('PREFLIGHT_RUN', 'actions/runs/46752952193'),
-              ('PREFLIGHT_JOBS', 'actions/runs/46752952193/jobs?per_page=100'),
-              ('PREFLIGHT_LOGS', 'actions/jobs/143020725285/logs'),
-          ]
-          for name, path in paths:
-              try:
-                  result = subprocess.run(['gh','api',repo+path], capture_output=True, timeout=20)
-                  match = re.search(rb'HTTP\s+([1-5][0-9]{2})\b', result.stderr)
-                  status = match.group(1).decode('ascii') if match else 'UNKNOWN'
-                  valid = result.returncode == 0 and len(result.stdout) <= 8*1024*1024
-                  print(f'B2B_DIAG_{name}={"OK" if valid else "BLOCKED"} RC={result.returncode} HTTP={status} BYTES={len(result.stdout)}')
-                  if valid and name.endswith('_CI_RUNS'):
-                      data = json.loads(result.stdout)
-                      print(f'B2B_DIAG_{name}_COUNT={data.get("total_count", -1)}')
-              except subprocess.TimeoutExpired:
-                  print(f'B2B_DIAG_{name}=TIMEOUT')
-              except Exception:
-                  print(f'B2B_DIAG_{name}=UNCONFIRMED')
+          python - <<'PY'
+          import re
+          from ops import serviceit_b2b_geo_review_workflow_gate as g
+          from leadpilot import serviceit_public_evidence_research as p
+          import httpx
 
-          # GitHub documents a 302 to a short-lived log URL. Do not send the
-          # GitHub token to the redirected host; never print the signed URL.
-          import os, urllib.request, urllib.error, urllib.parse
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  return None
-          opener = urllib.request.build_opener(NoRedirect)
-          endpoint = 'https://api.github.com/' + repo + 'actions/jobs/143020725285/logs'
-          request = urllib.request.Request(endpoint, headers={
-              'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
-              'Accept': 'application/vnd.github+json',
-              'X-GitHub-Api-Version': '2022-11-28',
-              'User-Agent': 'serviceit-readonly-proof-diagnostic',
-          })
-          try:
-              with opener.open(request, timeout=20) as response:
-                  print('B2B_DIAG_LOG_API_HTTP=' + str(response.status))
-                  data = response.read(8*1024*1024 + 1)
-                  print('B2B_DIAG_LOG_DIRECT_BYTES=' + str(len(data)))
-          except urllib.error.HTTPError as error:
-              print('B2B_DIAG_LOG_API_HTTP=' + str(error.code))
-              location = error.headers.get('Location', '')
-              parsed = urllib.parse.urlsplit(location)
-              if error.code == 302 and parsed.scheme == 'https' and parsed.hostname and not parsed.username and not parsed.password:
-                  try:
-                      with opener.open(urllib.request.Request(location, headers={'User-Agent':'serviceit-readonly-proof-diagnostic'}), timeout=20) as response:
-                          print('B2B_DIAG_LOG_STORAGE_HTTP=' + str(response.status))
-                          data = response.read(8*1024*1024 + 1)
-                          print('B2B_DIAG_LOG_STORAGE_BYTES=' + str(len(data)))
-                          valid = len(data) <= 8*1024*1024 and any(line.endswith(b' B2BREC_PREFLIGHT_PASSED=YES') for line in data.splitlines())
-                          print('B2B_DIAG_LOG_MARKER=' + ('YES' if valid else 'NO'))
-                  except urllib.error.HTTPError as storage_error:
-                      print('B2B_DIAG_LOG_STORAGE_HTTP=' + str(storage_error.code))
-                  except Exception as storage_error:
-                      print('B2B_DIAG_LOG_STORAGE_ERROR=' + type(storage_error).__name__)
-          except Exception as error:
-              print('B2B_DIAG_LOG_API_ERROR=' + type(error).__name__)
+          def code(exc):
+              if isinstance(exc, (g.Blocked, p.ResearchBlocked)):
+                  value = str(exc)
+                  if re.fullmatch(r"[A-Z0-9_]{1,80}", value):
+                      return value
+              return type(exc).__name__
+
+          def probe(name, fn):
+              try:
+                  result = fn()
+                  print("B2B_DIAG_" + name + "=OK", flush=True)
+                  return True, result
+              except Exception as exc:
+                  print("B2B_DIAG_" + name + "=" + code(exc), flush=True)
+                  return False, None
+
+          # Historical replay only: no proof file, host access, deployment or
+          # release command. The real gate is unchanged and keeps its freshness limit.
+          print("B2B_DIAG_HISTORICAL_ONLY=YES", flush=True)
+          original_get = g.get
+          def traced_get(path, **kw):
+              label = re.sub(r"[^A-Za-z0-9]+", "_", path.split("?")[0]).upper()
+              try:
+                  result = original_get(path, **kw)
+              except Exception as exc:
+                  print("B2B_DIAG_GET_" + label + "=" + code(exc), flush=True)
+                  raise
+              print("B2B_DIAG_GET_" + label + "=OK", flush=True)
+              return result
+          g.get = traced_get
+          # A historical preflight is intentionally stale. Do not generate any
+          # release evidence; replay structural checks only.
+          g.fresh = lambda now, timestamp: None
+          event = {"action":"created","sender":{"login":"Ramzes2023"},
+                   "comment":{"body":g.COMMAND+" 46794703047","user":{"login":"Ramzes2023"}},
+                   "issue":{"number":314}}
+          probe("COLLECT_HISTORICAL", lambda: g.collect(event, "2877f2ec66f7f4bf7e3e0af6bdf31c3a20d6a3ac"))
+          with httpx.Client(trust_env=False, follow_redirects=False) as client:
+              ok, _ = probe("PUBLIC_ROBOTS", lambda: p._robots(client, g.PUBLIC_URL, {"b2b-center.ru"}))
+              if ok:
+                  ok, raw = probe("PUBLIC_PAGE", lambda: p._get(client, g.PUBLIC_URL, {"b2b-center.ru"}))
+                  if ok:
+                      parser = p.VisibleText()
+                      parser.feed(raw)
+                      probe("PUBLIC_EXACT_FIELDS", lambda: g.active_text(parser.parts))
+          print("B2B_DIAG_PRODUCTION_WRITES=0", flush=True)
           PY

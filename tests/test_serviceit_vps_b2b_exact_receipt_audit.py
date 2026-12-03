@@ -45,7 +45,7 @@ def test_output_is_sanitized(capsys):
         4706462, 4704185, 4706517, 4706417, 4706373, 4706202, 4705955,
         4706785, 4706567, 4705855, 4706680,
         4707348, 4706858, 4706853, 4706844, 4707014,
-        4665677, 4705709, 4707483,
+        4665677, 4705709, 4707483, 4708328,
     } == set(TARGETS)
     assert len(TARGETS) == len(set(TARGETS))
 
@@ -415,3 +415,38 @@ def test_classifier_fingerprint_is_diagnostic_and_shell_parses():
     assert "docker run " not in script and "docker stop " not in script
     if shutil.which("bash"):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+@pytest.mark.parametrize("pending,uncertain,gate", [(0,0,"YES"),(1,0,"NO"),(0,1,"NO")])
+def test_intake_queue_preflight_only_reads(pending, uncertain, gate, capsys):
+    from ops.serviceit_vps_b2b_exact_receipt_audit import intake_queue_preflight
+    class Result:
+        def __init__(self, row):
+            self.row = row
+        def fetchone(self):
+            return self.row
+    class Connection:
+        def execute(self, sql):
+            if sql == "SHOW transaction_read_only":
+                return Result(("on",))
+            assert sql.strip().startswith("SELECT")
+            assert "FROM serviceit_vps_b2b_inbox" in sql
+            return Result((pending, uncertain))
+    intake_queue_preflight(Connection())
+    assert capsys.readouterr().out.splitlines() == [
+        f"B2B_EXACT_INTAKE_PENDING_COUNT={pending}",
+        f"B2B_EXACT_INTAKE_POST_UNCERTAIN_COUNT={uncertain}",
+        f"B2B_EXACT_INTAKE_QUEUE_QUIESCENT_SAMPLE={gate}",
+    ]
+
+
+def test_intake_queue_preflight_rejects_non_readonly():
+    from ops.serviceit_vps_b2b_exact_receipt_audit import intake_queue_preflight
+    class Connection:
+        def execute(self, sql):
+            assert sql == "SHOW transaction_read_only"
+            return self
+        def fetchone(self):
+            return ("off",)
+    with pytest.raises(RuntimeError, match="INTAKE_PREFLIGHT_NOT_READ_ONLY"):
+        intake_queue_preflight(Connection())

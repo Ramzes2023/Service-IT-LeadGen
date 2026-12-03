@@ -376,7 +376,10 @@ function classifyServices_(title) {
       "|компьютер" + suffix + "|рабоч" + suffix + "\\s+станци" + suffix +
       "|монитор(?:ы|ов|ам|ами|е|а)?" +
       "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+(?:ит|it)[\\s-]*оборудован" + suffix +
-      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+систем" + suffix + "\\s+ленточн" + suffix + "\\s+хранени" + suffix + "\\s+данн" + suffix,
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+систем" + suffix + "\\s+ленточн" + suffix + "\\s+хранени" + suffix + "\\s+данн" + suffix +
+      "|(?<!" + WORD + ")macbook\\s+(?:air|pro)(?!" + WORD + ")" +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+планшет" + suffix +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+пк\\s*[+]\\s*рабоч" + suffix + "\\s+мест" + suffix,
       "iu"
     ),
     "CLOUD": new RegExp(
@@ -393,7 +396,8 @@ function classifyServices_(title) {
       "|лицензи" + suffix + "\\s+(?:на\\s+)?(?:программн" + suffix +
       "\\s+обеспечен" + suffix + "|по)" +
       "|(?:продлени" + suffix + "|поставк" + suffix +
-      ")\\s+(?:лицензи" + suffix + "\\s+)?(?:microsoft\\s*)?(?:teams|m365|office\\s*365)", "iu"
+      ")\\s+(?:лицензи" + suffix + "\\s+)?(?:microsoft\\s*)?(?:teams|m365|office\\s*365)" +
+      "|(?<!" + WORD + ")(?:предоставлени|продлени|приобретени|закупк)" + suffix + "\\s+подписк" + suffix + "\\s+на\\s+(?:сервис\\s+)?chatgpt(?!" + WORD + ")", "iu"
     )
   };
   const result = [];

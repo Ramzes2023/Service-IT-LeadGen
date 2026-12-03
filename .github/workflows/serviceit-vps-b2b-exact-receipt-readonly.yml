@@ -109,3 +109,46 @@ jobs:
           grep -qx 'B2B_EXACT_WRITER_CRM_WRITES=0' "$RUNNER_TEMP/b2b-exact-receipt/status"
           grep -qx 'B2B_EXACT_CRM_WRITES=0' "$RUNNER_TEMP/b2b-exact-receipt/status"
           grep -qx 'B2B_EXACT_PG_WRITES=0' "$RUNNER_TEMP/b2b-exact-receipt/status"
+      - name: Read exact installed B2B classifier fingerprints (no writes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(sha256sum leadpilot/b2b_email_opportunity_bridge.py | cut -d' ' -f1)"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+          ssh -T -i "$RUNNER_TEMP/b2b-exact-receipt/id" \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/b2b-exact-receipt/hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" "bash -s -- '$expected'" \
+            > "$RUNNER_TEMP/b2b-exact-receipt/classifier-baseline" 2>/dev/null <<'REMOTE'
+          set -euo pipefail
+          expected="$1"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+          for role in COORDINATOR WRITER RECEIVER; do
+            case "$role" in
+              COORDINATOR) container=serviceit-leadgen-vps-coordinator-1 ;;
+              WRITER) container=serviceit-b2b-vps-writer-1 ;;
+              RECEIVER) container=serviceit-b2b-vps-receiver-1 ;;
+            esac
+            id="$(docker inspect --format '{{.Id}}' "$container")"
+            image="$(docker inspect --format '{{.Image}}' "$container")"
+            [[ "$id" =~ ^[a-f0-9]{64}$ && "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+            [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$image" ]]
+            [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == true ]]
+            digest="$(docker exec "$container" sha256sum /app/leadpilot/b2b_email_opportunity_bridge.py)"
+            digest="${digest%% *}"
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$(docker inspect --format '{{.Id}}' "$container")" == "$id" ]]
+            [[ "$(docker inspect --format '{{.Image}}' "$container")" == "$image" ]]
+            [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == true ]]
+            match=NO; if [[ "$digest" == "$expected" ]]; then match=YES; fi
+            printf 'B2B_CLASSIFIER_%s_CONTAINER=%s\n' "$role" "$id"
+            printf 'B2B_CLASSIFIER_%s_IMAGE=%s\n' "$role" "$image"
+            printf 'B2B_CLASSIFIER_%s_SOURCE=%s\n' "$role" "$digest"
+            printf 'B2B_CLASSIFIER_%s_MATCH_MAIN=%s\n' "$role" "$match"
+          done
+          REMOTE
+          file="$RUNNER_TEMP/b2b-exact-receipt/classifier-baseline"
+          [[ "$(wc -l < "$file")" == 12 ]]
+          [[ "$(grep -xcE 'B2B_CLASSIFIER_(COORDINATOR|WRITER|RECEIVER)_((CONTAINER|SOURCE)=[a-f0-9]{64}|IMAGE=sha256:[a-f0-9]{64}|MATCH_MAIN=(YES|NO))' "$file")" == 12 ]]
+          cat "$file"

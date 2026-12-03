@@ -45,6 +45,7 @@ def test_output_is_sanitized(capsys):
         4706462, 4704185, 4706517, 4706417, 4706373, 4706202, 4705955,
         4706785, 4706567, 4705855, 4706680,
         4707348, 4706858, 4706853, 4706844, 4707014,
+        4665677, 4705709, 4707483,
     } == set(TARGETS)
     assert len(TARGETS) == len(set(TARGETS))
 
@@ -397,3 +398,20 @@ def test_native_checkpoint_details_invalid_fields_and_empty_readback():
     assert result["NATIVE_AI_NINE_V1_CHECKPOINT"] is False
     assert result["NATIVE_AI_NINE_V1_CURRENT_DIGEST_MATCH"] is False
     assert result["NATIVE_TASK_V1_CURRENT_DIGEST_MATCH"] is False
+
+def test_classifier_fingerprint_is_diagnostic_and_shell_parses():
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import textwrap
+    workflow = Path(".github/workflows/serviceit-vps-b2b-exact-receipt-readonly.yml").read_text("utf-8")
+    step = workflow.split("      - name: Read exact installed B2B classifier fingerprints (no writes)\n", 1)[1]
+    script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+    assert "for role in COORDINATOR WRITER RECEIVER" in script
+    assert "sha256sum /app/leadpilot/b2b_email_opportunity_bridge.py" in script
+    assert "docker image inspect --format" in script
+    assert "MATCH_MAIN" in script
+    assert "grep -xcE" in script and "== 12" in script
+    assert "docker run " not in script and "docker stop " not in script
+    if shutil.which("bash"):
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)

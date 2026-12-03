@@ -24,7 +24,7 @@ TARGETS = (
     4706462, 4704185, 4706517, 4706417, 4706373, 4706202, 4705955,
     4706785, 4706567, 4705855, 4706680,
     4707348, 4706858, 4706853, 4706844, 4707014,
-    4665677, 4705709, 4707483,
+    4665677, 4705709, 4707483, 4708328,
 )
 STATES = frozenset(("ABSENT", "PENDING", "POST_UNCERTAIN", "VERIFIED", "EXISTING",
                     "REVIEW", "RESERVED", "WRITE_INTENT", "NO_CHANGE", "CONFLICT",
@@ -332,6 +332,20 @@ def sparse_preflight(item, notice, card, source, safe_notice, status_key, fields
     return status_present, valid, source_ok
 
 
+def intake_queue_preflight(conn):
+    """Report only B2B intake counts; not an authorization or a stable lock."""
+    if conn.execute("SHOW transaction_read_only").fetchone()[0] != "on":
+        raise RuntimeError("INTAKE_PREFLIGHT_NOT_READ_ONLY")
+    pending, uncertain = conn.execute("""
+        SELECT count(*) FILTER (WHERE state='PENDING'),
+               count(*) FILTER (WHERE state='POST_UNCERTAIN')
+        FROM serviceit_vps_b2b_inbox
+    """).fetchone()
+    emit("INTAKE_PENDING_COUNT", pending)
+    emit("INTAKE_POST_UNCERTAIN_COUNT", uncertain)
+    emit("INTAKE_QUEUE_QUIESCENT_SAMPLE", "YES" if pending == 0 and uncertain == 0 else "NO")
+
+
 def main():
     emit("COORDINATOR_START", "YES")
     exact = len(sys.argv) == 2 and exact_file("serviceit_vps_b2b_dossier_v11_worker.py", sys.argv[1])
@@ -352,6 +366,7 @@ def main():
     env = dict(os.environ)
     with db(env) as conn, conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
+        intake_queue_preflight(conn)
         rows = conn.execute("""
             SELECT v.card_id,v.status,v.source_hash,v.after_fields,v.salt,v.digest,b.source_id,v.before_fields
             FROM serviceit_vps_b2b_dossier_v11_receipts v

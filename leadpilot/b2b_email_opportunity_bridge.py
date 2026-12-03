@@ -103,6 +103,17 @@ def classify_services(title: str) -> list[str]:
     if not isinstance(title, str):
         return []
     groups = [group for group, pattern in KINDS.items() if pattern.search(title)]
+    # Narrow B2B product/service titles; category fit is not geography approval.
+    if "LICENSES" not in groups and re.search(
+        r"(?:поставк|сопровождени|адаптаци|продлени|предоставлени)[^\W\d_]*.{0,180}консультант\s*плюс(?!\w)"
+        r"|консультант\s*плюс(?!\w).{0,100}(?:сопровождени|адаптаци|поставк|продлени|лицензи)[^\W\d_]*",
+        title, re.I,
+    ):
+        groups.append("LICENSES")
+    if "SERVERS" not in groups and re.fullmatch(
+        r"\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*", title, re.I,
+    ):
+        groups.append("SERVERS")
     if IT_CONTEXT.search(title) and IT_INTEGRATION.search(title):
         groups.append("INTEGRATION")
     return sorted(groups)

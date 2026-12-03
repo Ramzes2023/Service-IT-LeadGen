@@ -404,6 +404,11 @@ function classifyServices_(title) {
   Object.keys(patterns).forEach(function (key) {
     if (patterns[key].test(title)) result.push(key);
   });
+  // Narrow B2B product/service titles; category fit is not geography approval.
+  const consultantPlus = /(?:поставк|сопровождени|адаптаци|продлени|предоставлени)[\p{L}]*.{0,180}консультант\s*плюс(?![\p{L}\p{N}_])|консультант\s*плюс(?![\p{L}\p{N}_]).{0,100}(?:сопровождени|адаптаци|поставк|продлени|лицензи)[\p{L}]*/iu;
+  const vipnetAppliance = /^\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*$/iu;
+  if (consultantPlus.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
+  if (vipnetAppliance.test(title) && result.indexOf("SERVERS") < 0) result.push("SERVERS");
   const context = new RegExp(
     "(?<!" + WORD + ")1[сc](?!" + WORD + ")|1[сc]:|битрикс[\\s-]*24|" +
     "(?<!" + WORD + ")(?:crm|срм|api|erp|wms|эдо|ккт|ит|it|субд)(?!" + WORD + ")|" +

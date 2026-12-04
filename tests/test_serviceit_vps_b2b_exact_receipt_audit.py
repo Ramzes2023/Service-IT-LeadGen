@@ -412,8 +412,16 @@ def test_classifier_fingerprint_is_diagnostic_and_shell_parses():
     assert "sha256sum /app/leadpilot/b2b_email_opportunity_bridge.py" in script
     assert "docker image inspect --format" in script
     assert "MATCH_MAIN" in script
-    assert "grep -xcE" in script and "== 12" in script
-    assert "docker run " not in script and "docker stop " not in script
+    assert "grep -xcE" in script and script.count("== 18") == 2
+    assert "IMAGE_SOURCE IMAGE_MATCH_RUNNING" in script
+    assert "docker create --pull=never --network none --read-only" in script
+    assert "--entrypoint /bin/false" in script
+    assert 'docker cp -L "$probe:/app/leadpilot/b2b_email_opportunity_bridge.py" -' in script
+    assert "tar -xOf - b2b_email_opportunity_bridge.py | sha256sum" in script
+    assert 'docker rm -v "$probe"' in script and "trap " in script
+    assert all(command not in script for command in (
+        "docker run ", "docker start ", "docker stop ", "docker restart ", "docker pull ",
+    ))
     if shutil.which("bash"):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 

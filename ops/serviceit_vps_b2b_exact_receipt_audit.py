@@ -29,6 +29,8 @@ TARGETS = (
     4708768, 58036, 4708593,
     # Authenticated Dec 4 13:02 MSK notice; diagnostic only, never replay.
     4709688, 4709618,
+    # Authenticated Dec 4 16:01 MSK digest; diagnostics only, no replay.
+    4708392, 4710174, 4710010, 4710033, 4710057,
 )
 STATES = frozenset(("ABSENT", "PENDING", "POST_UNCERTAIN", "VERIFIED", "EXISTING",
                     "REVIEW", "RESERVED", "WRITE_INTENT", "NO_CHANGE", "CONFLICT",

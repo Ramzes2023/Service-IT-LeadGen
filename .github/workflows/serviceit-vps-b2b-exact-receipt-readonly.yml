@@ -138,6 +138,13 @@ jobs:
             digest="$(docker exec "$container" sha256sum /app/leadpilot/b2b_email_opportunity_bridge.py)"
             digest="${digest%% *}"
             [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            # Local immutable image only: no mounts, network, pull, app imports or secrets.
+            image_digest="$(timeout 60 docker run --rm --pull=never --network none --read-only \
+              --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
+              --entrypoint python "$image" -B -c \
+              "import hashlib;from pathlib import Path;print(hashlib.sha256(Path('/app/leadpilot/b2b_email_opportunity_bridge.py').read_bytes()).hexdigest())")"
+            [[ "$image_digest" =~ ^[a-f0-9]{64}$ ]]
+            image_match=NO; if [[ "$image_digest" == "$digest" ]]; then image_match=YES; fi
             [[ "$(docker inspect --format '{{.Id}}' "$container")" == "$id" ]]
             [[ "$(docker inspect --format '{{.Image}}' "$container")" == "$image" ]]
             [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == true ]]
@@ -146,9 +153,16 @@ jobs:
             printf 'B2B_CLASSIFIER_%s_IMAGE=%s\n' "$role" "$image"
             printf 'B2B_CLASSIFIER_%s_SOURCE=%s\n' "$role" "$digest"
             printf 'B2B_CLASSIFIER_%s_MATCH_MAIN=%s\n' "$role" "$match"
+            printf 'B2B_CLASSIFIER_%s_IMAGE_SOURCE=%s\n' "$role" "$image_digest"
+            printf 'B2B_CLASSIFIER_%s_IMAGE_MATCH_RUNNING=%s\n' "$role" "$image_match"
           done
           REMOTE
           file="$RUNNER_TEMP/b2b-exact-receipt/classifier-baseline"
-          [[ "$(wc -l < "$file")" == 12 ]]
-          [[ "$(grep -xcE 'B2B_CLASSIFIER_(COORDINATOR|WRITER|RECEIVER)_((CONTAINER|SOURCE)=[a-f0-9]{64}|IMAGE=sha256:[a-f0-9]{64}|MATCH_MAIN=(YES|NO))' "$file")" == 12 ]]
+          [[ "$(wc -l < "$file")" == 18 ]]
+          [[ "$(grep -xcE 'B2B_CLASSIFIER_(COORDINATOR|WRITER|RECEIVER)_((CONTAINER|SOURCE|IMAGE_SOURCE)=[a-f0-9]{64}|IMAGE=sha256:[a-f0-9]{64}|(MATCH_MAIN|IMAGE_MATCH_RUNNING)=(YES|NO))' "$file")" == 18 ]]
+          for role in COORDINATOR WRITER RECEIVER; do
+            for key in CONTAINER IMAGE SOURCE MATCH_MAIN IMAGE_SOURCE IMAGE_MATCH_RUNNING; do
+              [[ "$(grep -c "^B2B_CLASSIFIER_${role}_${key}=" "$file")" == 1 ]]
+            done
+          done
           cat "$file"

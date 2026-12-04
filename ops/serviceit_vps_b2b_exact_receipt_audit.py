@@ -27,6 +27,8 @@ TARGETS = (
     4665677, 4705709, 4707483, 4708328,
     # Dec 3 evening: market-study ID is a diagnostic control only.
     4708768, 58036, 4708593,
+    # Authenticated Dec 4 13:02 MSK notice; diagnostic only, never replay.
+    4709688, 4709618,
 )
 STATES = frozenset(("ABSENT", "PENDING", "POST_UNCERTAIN", "VERIFIED", "EXISTING",
                     "REVIEW", "RESERVED", "WRITE_INTENT", "NO_CHANGE", "CONFLICT",

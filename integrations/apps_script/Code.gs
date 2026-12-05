@@ -731,16 +731,17 @@ function pollAndDispatchB2B() {
  * Never prints subject, MIME, message ID, secret, or customer data.
  */
 /**
- * Owner-only read-only trace of FOUR independently observed vendor tender IDs.
- * This reveals only fixed state names and counts, never Gmail message IDs,
- * subject text, HMAC secret, dispatch UUID, source payload or contacts.
+ * Owner-only read-only trace of seven independently observed vendor tender IDs.
+ * This reveals only fixed state names and counts, including spam/trash visibility,
+ * never Gmail message IDs, subject text, HMAC secret, dispatch UUID, source payload or contacts.
  * Source markers cannot be reset by this function.
  */
 function serviceITB2BExactDeliveryAuditReadOnly() {
   privateConfig_();
   assertMailbox_();
   const props = scriptProperties_();
-  const tenderIds = ["4677923", "4677837", "4674919", "4679263"];
+  const tenderIds = ["4677923", "4677837", "4674919", "4679263",
+    "4710563", "4710482", "4710451"];
   const safeStates = ["DONE","NO_MATCH","BASELINE","REVIEW_REQUIRED",
     "PARTIAL_REVIEW","PENDING","UNPROCESSED"];
   const safeSource = /^(DISPATCHED|DISPATCH_UNCERTAIN|RESERVED|RETIRED_DO_NOT_RECREATE|EXISTS_DO_NOT_RECREATE)(?::|$)/;
@@ -751,24 +752,41 @@ function serviceITB2BExactDeliveryAuditReadOnly() {
       tender_id: tid,
       source_status: statusMatch ? statusMatch[1] : receipt ? "OTHER_REVIEW" : "NO_SOURCE_RECEIPT",
       vendor_emails: 0,
-      email_states: {}
+      email_states: {},
+      mailbox_locations: {VISIBLE: 0, SPAM: 0, TRASH: 0, UNKNOWN: 0}
     };
-    // Search only exact tender number and authenticated vendor address;
-    // no email is opened, modified or transmitted to our VPS.
+    // Visibility diagnostic only: a From search is not authentication.
+    // Unlike the production poll, include Spam/Trash and use a longer window
+    // to trace historical missing tenders. Read only message IDs and labels;
+    // never parse, dispatch, alter Gmail labels or update source properties.
     const response = Gmail.Users.Messages.list("me", {
-      q: "from:marketplace@b2b-center.ru newer_than:14d \"" + tid + "\"",
+      q: "from:marketplace@b2b-center.ru newer_than:60d \"" + tid + "\"",
       maxResults: 10,
-      includeSpamTrash: false
+      includeSpamTrash: true
     });
     const matches = response && Array.isArray(response.messages) ? response.messages : [];
     if (response && response.nextPageToken) {
       row.email_search = "MORE_THAN_10_REVIEW";
     }
+    const seen = new Set();
     matches.forEach(function (item) {
       if (!item || typeof item.id !== "string" ||
           !/^[a-f0-9]{16,24}$/i.test(item.id)) {
         throw new Error("SERVICEIT_GMAIL_MESSAGE_ID_INVALID");
       }
+      if (seen.has(item.id)) return;
+      seen.add(item.id);
+      const metadata = Gmail.Users.Messages.get("me", item.id, {
+        format: "minimal", fields: "id,labelIds"
+      });
+      if (!metadata || metadata.id !== item.id) {
+        throw new Error("SERVICEIT_GMAIL_READBACK_ID_MISMATCH");
+      }
+      const labels = metadata.labelIds;
+      const location = !Array.isArray(labels) ? "UNKNOWN" :
+        labels.indexOf("TRASH") >= 0 ? "TRASH" :
+        labels.indexOf("SPAM") >= 0 ? "SPAM" : "VISIBLE";
+      row.mailbox_locations[location]++;
       row.vendor_emails++;
       const state = props.getProperty("SERVICEIT_EMAIL_" + item.id) || "UNPROCESSED";
       const safe = safeStates.indexOf(state) >= 0 ? state : "OTHER_REVIEW";

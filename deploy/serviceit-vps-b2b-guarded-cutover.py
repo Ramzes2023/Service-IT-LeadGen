@@ -7,6 +7,7 @@ read-only Bitrix source identity check before old containers are stopped.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -253,6 +254,130 @@ def rollback(backups, original, candidates):
         return True
     except Exception:
         return False
+
+
+CLASSIFIER = "b2b_email_opportunity_bridge.py"
+CLASSIFIER_ROLES = {RECEIVER: "receiver", WRITER: "writer"}
+CLASSIFIER_HASH_CODE = (
+    "import hashlib;from pathlib import Path;"
+    "print(hashlib.sha256(Path('/app/leadpilot/b2b_email_opportunity_bridge.py').read_bytes()).hexdigest())"
+)
+
+
+def classifier_image_hash(image_id):
+    return run([
+        "docker", "run", "--rm", "--network", "none", "--pull", "never",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "10001:10001", "--entrypoint", "python",
+        image_id, "-B", "-c", CLASSIFIER_HASH_CODE,
+    ], timeout=90).stdout.strip()
+
+
+def classifier_image_id(ref):
+    return run(["docker", "image", "inspect", "-f", "{{.Id}}", ref]).stdout.strip()
+
+
+def classifier_layers(ref):
+    layers = json.loads(run([
+        "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", ref,
+    ]).stdout)
+    need(isinstance(layers, list) and bool(layers)
+         and all(isinstance(layer, str)
+                 and re.fullmatch(r"sha256:[a-f0-9]{64}", layer) for layer in layers),
+         "CLASSIFIER_IMAGE_LAYERS_UNVERIFIED")
+    return layers
+
+
+def verify_classifier_originals(expected, old_sha):
+    """Check both audited live IDs and their immutable local image bytes."""
+    for name in CLASSIFIER_ROLES:
+        container_id, image_id = expected[name]
+        live = inspect(name)
+        need(live.get("Id") == container_id and live.get("Image") == image_id
+             and live.get("State", {}).get("Running") is True,
+             "CLASSIFIER_ORIGINAL_ID_DRIFT")
+        need(classifier_image_id(image_id) == image_id,
+             "CLASSIFIER_ORIGINAL_IMAGE_DRIFT")
+        live_sha = run([
+            "docker", "exec", container_id, "python", "-B", "-c", CLASSIFIER_HASH_CODE,
+        ], timeout=60).stdout.strip()
+        need(live_sha == old_sha and classifier_image_hash(image_id) == old_sha,
+             "CLASSIFIER_ORIGINAL_SOURCE_DRIFT")
+
+
+def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
+    """Build role-specific candidates only; never stop, rename or start live services.
+
+    The caller must supply independently audited container/image IDs and exact
+    reviewed file hashes. This helper is not a promotion or a production gate:
+    the existing guarded workflow must still attest current config, queue,
+    rollback and candidate behavior before any cutover.
+    """
+    need(re.fullmatch(r"[0-9]{7,16}", run_id) is not None
+         and all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (old_sha, new_sha))
+         and old_sha != new_sha, "CLASSIFIER_RELEASE_INPUT_INVALID")
+    need(set(expected) == set(CLASSIFIER_ROLES)
+         and all(isinstance(value, tuple) and len(value) == 2
+                 and re.fullmatch(r"[a-f0-9]{64}", value[0])
+                 and re.fullmatch(r"sha256:[a-f0-9]{64}", value[1])
+                 for value in expected.values())
+         and len({value[0] for value in expected.values()}) == len(CLASSIFIER_ROLES),
+         "CLASSIFIER_BASELINE_INPUT_INVALID")
+    stage = Path(stage)
+    source = stage / CLASSIFIER
+    need(stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid()
+         and stage.stat().st_mode & 0o077 == 0
+         and source.is_file() and not source.is_symlink()
+         and source.stat().st_uid == os.geteuid()
+         and 0 < source.stat().st_size <= 190000,
+         "CLASSIFIER_STAGE_UNTRUSTED")
+    data = source.read_bytes()
+    need(hashlib.sha256(data).hexdigest() == new_sha,
+         "CLASSIFIER_STAGED_SOURCE_DRIFT")
+    verify_classifier_originals(expected, old_sha)
+    tags = {}
+    for name, role in CLASSIFIER_ROLES.items():
+        baseline = f"serviceit-b2b-{role}:classifier-base-{run_id}"
+        target = f"serviceit-b2b-{role}:classifier-candidate-{run_id}"
+        for tag in (baseline, target):
+            need(run(["docker", "image", "inspect", tag], check=False).returncode != 0,
+                 "CLASSIFIER_RELEASE_TAG_ALREADY_EXISTS")
+        tags[name] = (baseline, target)
+
+    candidates = {}
+    for name, role in CLASSIFIER_ROLES.items():
+        _, image_id = expected[name]
+        baseline, target = tags[name]
+        build = stage / ("classifier-build-" + role)
+        build.mkdir(mode=0o700, exist_ok=False)
+        (build / CLASSIFIER).write_bytes(data)
+        dockerfile = build / "Dockerfile"
+        dockerfile.write_text(
+            "FROM " + baseline + "\nCOPY --chmod=0444 " + CLASSIFIER
+            + " /app/leadpilot/" + CLASSIFIER + "\n", encoding="utf-8")
+        base_layers = classifier_layers(image_id)
+        run(["docker", "tag", image_id, baseline])
+        need(classifier_image_id(baseline) == image_id,
+             "CLASSIFIER_BASE_TAG_DRIFT")
+        run(["docker", "build", "--network", "none", "--pull=false", "--no-cache",
+             "--tag", target, "-f", str(dockerfile), str(build)], timeout=250)
+        candidate = classifier_image_id(target)
+        need(re.fullmatch(r"sha256:[a-f0-9]{64}", candidate) is not None
+             and candidate != image_id and classifier_image_id(baseline) == image_id,
+             "CLASSIFIER_CANDIDATE_ID_UNVERIFIED")
+        layers = classifier_layers(candidate)
+        need(len(layers) == len(base_layers) + 1 and layers[:-1] == base_layers,
+             "CLASSIFIER_CANDIDATE_PARENT_DRIFT")
+        need(classifier_image_hash(candidate) == new_sha,
+             "CLASSIFIER_CANDIDATE_SOURCE_DRIFT")
+        candidates[name] = candidate
+    verify_classifier_originals(expected, old_sha)
+    for name, (_, target) in tags.items():
+        need(classifier_image_id(target) == candidates[name],
+             "CLASSIFIER_CANDIDATE_TAG_DRIFT")
+    return candidates
+
 
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")

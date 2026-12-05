@@ -633,6 +633,76 @@ def candidate_source_probe(original_id, original_image, candidate_image):
     attest()
 
 
+def classifier_queue_preflight(original_id, original_image, *, running=True):
+    """Sample the exact B2B intake queue with a read-only PG transaction.
+
+    A sample is not a lock. Call again after BOTH original services have
+    stopped and before starting either candidate. A nonzero/unknown result
+    blocks promotion; never reset an intake row or repeat a CRM POST.
+    """
+    need(isinstance(original_id, str)
+         and re.fullmatch(r"[a-f0-9]{64}", original_id) is not None
+         and isinstance(original_image, str)
+         and re.fullmatch(r"sha256:[a-f0-9]{64}", original_image) is not None
+         and type(running) is bool,
+         "CLASSIFIER_QUEUE_BASELINE_INVALID")
+
+    def attest():
+        doc = inspect(original_id)
+        need(doc.get("Id") == original_id and doc.get("Image") == original_image
+             and doc.get("State", {}).get("Running") is running
+             and doc.get("State", {}).get("Restarting") is False
+             and classifier_image_id(original_image) == original_image,
+             "CLASSIFIER_QUEUE_BASELINE_DRIFT")
+        need(doc.get("Config", {}).get("User") == "10001:10001"
+             and doc.get("HostConfig", {}).get("NetworkMode") == "host"
+             and doc.get("HostConfig", {}).get("ReadonlyRootfs") is True,
+             "CLASSIFIER_QUEUE_RUNTIME_UNVERIFIED")
+        environment(doc, WRITER)
+        mounts = doc.get("Mounts", [])
+        need(all(sum(1 for item in mounts
+                     if item.get("Destination") == key and item.get("RW") is False) == 1
+                 for key in MOUNTS[WRITER]),
+             "CLASSIFIER_QUEUE_SECRET_MOUNT_UNSAFE")
+        env = dict(item.split("=", 1) for item in doc["Config"]["Env"]
+                   if isinstance(item, str) and "=" in item)
+        for key, value in (("SERVICEIT_PG_HOST", "127.0.0.1"),
+                           ("SERVICEIT_PG_PORT", "5432"),
+                           ("SERVICEIT_PG_DB", "leadgen"),
+                           ("SERVICEIT_PG_USER", "leadgen")):
+            need(env.get(key, value) == value, "CLASSIFIER_QUEUE_PG_TARGET_DRIFT")
+
+    attest()
+    code = "\n".join((
+        "import os",
+        "from leadpilot.serviceit_vps_pg_queue import db",
+        "with db(dict(os.environ)) as conn, conn.transaction():",
+        "    conn.execute('SET TRANSACTION READ ONLY')",
+        "    conn.execute(\"SET LOCAL statement_timeout = '10s'\")",
+        "    if conn.execute('SHOW transaction_read_only').fetchone() != ('on',):",
+        "        raise RuntimeError('QUEUE_NOT_READ_ONLY')",
+        "    row = conn.execute(\"SELECT count(*) FILTER (WHERE state='PENDING'), count(*) FILTER (WHERE state='POST_UNCERTAIN') FROM serviceit_vps_b2b_inbox\").fetchone()",
+        "    if not isinstance(row, tuple) or len(row) != 2 or any(type(n) is not int or n < 0 for n in row):",
+        "        raise RuntimeError('QUEUE_COUNTS_UNVERIFIED')",
+        "    print('QUEUE_EMPTY' if row == (0, 0) else 'QUEUE_NOT_EMPTY')",
+    ))
+    result = run([
+        "docker", "run", "--rm", "--network", "host", "--pull", "never",
+        "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--volumes-from", original_id + ":ro",
+        "--env", "SERVICEIT_PG_HOST=127.0.0.1",
+        "--env", "SERVICEIT_PG_PORT=5432",
+        "--env", "SERVICEIT_PG_DB=leadgen",
+        "--env", "SERVICEIT_PG_USER=leadgen",
+        "--env", "SERVICEIT_PG_PASSWORD_FILE=/run/secrets/serviceit_pg_password",
+        "--entrypoint", "python", original_image, "-B", "-c", code,
+    ], timeout=45)
+    attest()
+    need(result.stdout.strip() == "QUEUE_EMPTY",
+         "CLASSIFIER_QUEUE_NOT_QUIESCENT_OR_UNVERIFIED")
+
+
 def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha):
     """Compose the pre-cutover gates; no worker start or live replacement.
 
@@ -644,6 +714,7 @@ def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha
     need(isinstance(core_id, str) and re.fullmatch(r"[a-f0-9]{64}", core_id)
          and core.get("State", {}).get("Running") is True,
          "CLASSIFIER_PREP_CORE_UNHEALTHY")
+    classifier_queue_preflight(*expected[WRITER])
     images = prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha)
     candidate_source_probe(*expected[WRITER], images[WRITER])
     containers = {}
@@ -656,6 +727,7 @@ def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha
             name, *expected[name], containers[name], images[name])
         need(classifier_image_hash(images[name]) == new_sha,
              "CLASSIFIER_PREP_FINAL_SOURCE_DRIFT")
+    classifier_queue_preflight(*expected[WRITER])
     current = inspect(CORE)
     need(current.get("Id") == core_id
          and current.get("State", {}).get("Running") is True,

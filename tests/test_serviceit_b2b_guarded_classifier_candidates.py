@@ -215,6 +215,8 @@ def test_guarded_prepare_orders_gates_and_never_promotes(monkeypatch, failure):
     events = []
     monkeypatch.setattr(cutover, "inspect", lambda name:
                         {"Id": "9"*64, "State": {"Running": True}})
+    monkeypatch.setattr(cutover, "classifier_queue_preflight",
+                        lambda *args: events.append("queue"))
     monkeypatch.setattr(cutover, "prepare_classifier_candidates",
                         lambda *args: events.append("images") or images)
     def proof(*args):
@@ -245,11 +247,67 @@ def test_guarded_prepare_orders_gates_and_never_promotes(monkeypatch, failure):
         with pytest.raises(cutover.Blocked):
             cutover.prepare_guarded_classifier_release(*args)
         if failure == "probe":
-            assert events == ["images", "probe"]
+            assert events == ["queue", "images", "probe"]
         else:
             assert events[-1] == "verify:" + cutover.RECEIVER
     else:
         assert cutover.prepare_guarded_classifier_release(*args) == (images, ids)
-        assert events == ["images", "probe", "create:"+cutover.RECEIVER,
+        assert events == ["queue", "images", "probe", "create:"+cutover.RECEIVER,
                           "create:"+cutover.WRITER, "originals",
-                          "verify:"+cutover.RECEIVER, "verify:"+cutover.WRITER]
+                          "verify:"+cutover.RECEIVER, "verify:"+cutover.WRITER, "queue"]
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("failure", [None, "pending", "uncertain", "unexpected", "mount", "pg", "drift", "restart"])
+def test_classifier_queue_probe_is_read_only_and_fails_closed(monkeypatch, running, failure):
+    old_id = "1" * 64
+    old_image = "sha256:" + "2" * 64
+    doc = {
+        "Id": old_id, "Image": old_image,
+        "State": {"Running": running, "Restarting": False},
+        "Config": {"User": "10001:10001", "Env": [
+            key + "=" + value for key, value in cutover.REQUIRED_ENV[cutover.WRITER].items()
+        ]},
+        "HostConfig": {"NetworkMode": "host", "ReadonlyRootfs": True},
+        "Mounts": [{"Destination": key, "RW": False}
+                   for key in cutover.MOUNTS[cutover.WRITER]],
+    }
+    calls = []
+    def inspect(name):
+        assert name == old_id
+        return doc
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if failure == "drift":
+            doc["State"]["Running"] = not running
+        return SimpleNamespace(
+            stdout={"pending": "QUEUE_NOT_EMPTY", "uncertain": "QUEUE_NOT_EMPTY",
+                    "unexpected": "unexpected"}.get(failure, "QUEUE_EMPTY"),
+            returncode=0)
+    monkeypatch.setattr(cutover, "inspect", inspect)
+    monkeypatch.setattr(cutover, "classifier_image_id", lambda image: image)
+    monkeypatch.setattr(cutover, "run", run)
+    if failure == "mount":
+        doc["Mounts"][0]["RW"] = True
+    if failure == "pg":
+        doc["Config"]["Env"].append("SERVICEIT_PG_HOST=other")
+    if failure == "restart":
+        doc["State"]["Restarting"] = True
+    if failure:
+        with pytest.raises(cutover.Blocked):
+            cutover.classifier_queue_preflight(old_id, old_image, running=running)
+    else:
+        cutover.classifier_queue_preflight(old_id, old_image, running=running)
+    if failure in {"mount", "pg", "restart"}:
+        assert calls == []
+        return
+    assert len(calls) == 1
+    argv = calls[0]
+    assert argv[:3] == ["docker", "run", "--rm"]
+    assert argv[argv.index("--volumes-from") + 1] == old_id + ":ro"
+    assert argv[argv.index("--pull") + 1] == "never"
+    assert "--read-only" in argv and old_image in argv
+    assert "SET TRANSACTION READ ONLY" in argv[-1]
+    assert "SHOW transaction_read_only" in argv[-1]
+    assert "state='PENDING'" in argv[-1] and "state='POST_UNCERTAIN'" in argv[-1]
+    assert "UPDATE " not in argv[-1] and "INSERT " not in argv[-1]

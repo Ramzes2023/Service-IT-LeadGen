@@ -403,6 +403,90 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
     return candidates
 
 
+
+def verify_classifier_container_candidate(name, original_id, original_image,
+                                          candidate_id, candidate_image):
+    """Read-only fail-closed gate for a created, never-started candidate.
+
+    Compare the actual Docker configuration, not just image defaults or a list
+    of known environment variables. Values stay in memory and error codes never
+    contain them. The caller must re-attest after creation and immediately
+    before cutover; this function alone does not authorize or perform a start.
+    """
+    need(name in CLASSIFIER_ROLES
+         and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                 for value in (original_id, candidate_id))
+         and original_id != candidate_id
+         and all(isinstance(value, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", value)
+                 for value in (original_image, candidate_image))
+         and original_image != candidate_image,
+         "CLASSIFIER_CONTAINER_BASELINE_INVALID")
+    original, _ = validate_existing(name)
+    candidate = inspect(candidate_id)
+    need(original.get("Id") == original_id
+         and original.get("Image") == original_image,
+         "CLASSIFIER_ORIGINAL_ID_DRIFT")
+    need(candidate.get("Id") == candidate_id
+         and candidate.get("Image") == candidate_image,
+         "CLASSIFIER_CANDIDATE_CONTAINER_ID_DRIFT")
+    state = candidate.get("State", {})
+    need(isinstance(state, dict) and state.get("Status") == "created"
+         and state.get("Running") is False
+         and state.get("Restarting") is False
+         and candidate.get("RestartCount") == 0,
+         "CLASSIFIER_CANDIDATE_NOT_PRISTINE")
+
+    def runtime(doc):
+        config, host = doc.get("Config"), doc.get("HostConfig")
+        need(isinstance(config, dict) and isinstance(host, dict)
+             and {"Image", "Hostname", "Env", "Entrypoint", "Cmd", "User",
+                  "WorkingDir", "Labels"}.issubset(config)
+             and {"NetworkMode", "ReadonlyRootfs", "RestartPolicy",
+                  "Memory", "PidsLimit", "SecurityOpt", "CapDrop"}.issubset(host)
+             and host["NetworkMode"] == "host"
+             and host["ReadonlyRootfs"] is True,
+             "CLASSIFIER_CONTAINER_CONFIG_INCOMPLETE")
+        # Image is the one intentional change, attested by top-level immutable
+        # image ID above. Docker's default hostname derives from container ID.
+        config = dict(config)
+        config.pop("Image")
+        if config["Hostname"] == doc["Id"][:12]:
+            config["Hostname"] = ("docker-default-hostname",)
+        return config, host
+
+    old_config, old_host = runtime(original)
+    new_config, new_host = runtime(candidate)
+    need(old_config == new_config, "CLASSIFIER_CONTAINER_CONFIG_DRIFT")
+    need(old_host == new_host, "CLASSIFIER_CONTAINER_HOST_CONFIG_DRIFT")
+
+    def mounts(doc):
+        entries = doc.get("Mounts")
+        need(isinstance(entries, list) and all(isinstance(item, dict)
+             and {"Type", "Source", "Destination", "RW"}.issubset(item)
+             and isinstance(item["Destination"], str)
+             and isinstance(item["RW"], bool) for item in entries),
+             "CLASSIFIER_CONTAINER_MOUNTS_INCOMPLETE")
+        mapped = {item["Destination"]: item for item in entries}
+        need(len(mapped) == len(entries) and MOUNTS[name].issubset(mapped)
+             and all(mapped[key]["RW"] is False for key in MOUNTS[name]),
+             "CLASSIFIER_CONTAINER_SECRET_MOUNT_UNSAFE")
+        return mapped
+
+    need(mounts(original) == mounts(candidate), "CLASSIFIER_CONTAINER_MOUNTS_DRIFT")
+    need(isinstance(original.get("Path"), str) and bool(original["Path"])
+         and isinstance(original.get("Args"), list)
+         and original.get("Path") == candidate.get("Path")
+         and original.get("Args") == candidate.get("Args"),
+         "CLASSIFIER_CONTAINER_COMMAND_DRIFT")
+    # Host networking must not conceal a second attached network. Endpoint
+    # state itself is intentionally not compared for an unstarted container.
+    for doc in (original, candidate):
+        networks = doc.get("NetworkSettings", {}).get("Networks")
+        need(isinstance(networks, dict) and set(networks) == {"host"},
+             "CLASSIFIER_CONTAINER_NETWORK_DRIFT")
+    return candidate_id
+
+
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")
     need(re.fullmatch(r"[0-9]{7,16}", ref) is not None, "RUN_ID_INVALID")

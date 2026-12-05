@@ -25,6 +25,7 @@ function message(id=MID, options={}) {
   return {
     id,
     internalDate: String(options.internalDate || CUTOVER + 1000),
+    labelIds: options.labelIds || ['INBOX'],
     payload: {
       headers: [
         {name:'From', value: options.from || 'B2B-Center <marketplace@b2b-center.ru>'},
@@ -65,6 +66,8 @@ function environment(options={}) {
             assert.strictEqual(_user,'me');
             if (args.maxResults===10) {
               assert.match(args.q,/from:marketplace@b2b-center\.ru/);
+              assert.match(args.q,/newer_than:60d/);
+              assert.strictEqual(args.includeSpamTrash,true);
               const tid=(args.q.match(/"(\d{7})"/)||[])[1];
               assert(tid);
               calls.list++;
@@ -74,6 +77,7 @@ function environment(options={}) {
             }
             assert.match(args.q,/from:\(b2b-center\.ru\)/);
             assert.strictEqual(args.maxResults,100);
+            assert.strictEqual(args.includeSpamTrash,false);
             calls.list++;
             return {messages:(mailboxMessages || [currentMessage]).map(m=>({id:m.id}))};
           },
@@ -81,6 +85,11 @@ function environment(options={}) {
             assert.strictEqual(_user,'me');
             const selected=(mailboxMessages || [currentMessage]).find(m=>m.id===id);
             assert(selected, 'message not in mock Gmail');
+            if (args.format==='minimal') {
+              assert.strictEqual(args.fields,'id,labelIds');
+              calls.get++;
+              return {id:selected.id,labelIds:selected.labelIds};
+            }
             assert(['full','raw'].includes(args.format));
             calls.get++;
             return args.format==='raw' ? {id:selected.id,raw:selected._advancedRawMissing ? '' : (selected._raw||'')} : selected;
@@ -231,7 +240,7 @@ test('Apps Script manifest grants only Gmail read, outbound HTTPS and time trigg
 });
 
 test('owner-only missing tender diagnostic counts exact Gmail states without secrets or writes',()=>{
-  const msg=message(MID,{body:[
+  const msg=message(MID,{labelIds:['TRASH'],body:[
     'Организатор закупки: АО "ПРИМЕР"',
     'Предмет закупки: Приобретение лицензий Teams (продление)',
     'https://www.b2b-center.ru/app/market-next/teams/tender-4677923/',
@@ -245,13 +254,18 @@ test('owner-only missing tender diagnostic counts exact Gmail states without sec
   }});
   const before=JSON.stringify(e.properties);
   const result=e.context.serviceITB2BExactDeliveryAuditReadOnly();
-  assert.strictEqual(result.tenders.length,4);
+  assert.strictEqual(result.tenders.length,7);
   assert.strictEqual(result.tenders[0].source_status,'DISPATCH_UNCERTAIN');
   assert.strictEqual(result.tenders[0].vendor_emails,1);
   assert.strictEqual(result.tenders[0].email_states.DONE,1);
+  assert.strictEqual(result.tenders[0].mailbox_locations.TRASH,1);
   assert.strictEqual(result.tenders[1].source_status,'NO_SOURCE_RECEIPT');
   assert.strictEqual(result.tenders[1].vendor_emails,1);
+  assert.strictEqual(result.tenders[1].mailbox_locations.TRASH,1);
   assert.strictEqual(result.tenders[2].vendor_emails,0);
+  assert.strictEqual(e.calls.get,2);
+  assert.strictEqual(e.calls.dispatch.length,0);
+  assert.strictEqual(e.calls.rest,0);
   assert.strictEqual(result.crm_writes,0);
   assert.strictEqual(result.vps_posts,0);
   assert.strictEqual(JSON.stringify(e.properties),before);

@@ -150,7 +150,7 @@ def source_probe():
     ], timeout=90)
     need(r.stdout.strip() == "PREWRITE_OK", "PREWRITE_SOURCE_ID_UNVERIFIED")
 
-def start_new(name: str, former: str, variables: dict):
+def start_new(name: str, former: str, variables: dict, candidates: dict):
     receiver = name == RECEIVER
     args = [
         "docker", "run", "-d", "--name", name, "--network", "host",
@@ -169,8 +169,14 @@ def start_new(name: str, former: str, variables: dict):
               "--host", "127.0.0.1", "--port", "18781",
               "--workers", "1", "--no-access-log"]
              if receiver else ["-m", "leadpilot.serviceit_vps_b2b_bridge"])
-    run(args, timeout=50)
-    need(inspect(name).get("State", {}).get("Running") is True,
+    result = run(args, timeout=50)
+    candidate_id = result.stdout.strip()
+    need(re.fullmatch(r"[a-f0-9]{64}", candidate_id) is not None,
+         "NEW_CONTAINER_ID_UNVERIFIED")
+    candidates[name] = candidate_id
+    current = inspect(name)
+    need(current.get("Id") == candidate_id
+         and current.get("State", {}).get("Running") is True,
          "NEW_CONTAINER_NOT_RUNNING")
 
 def check_receiver():
@@ -186,19 +192,57 @@ def check_receiver():
             time.sleep(2)
     raise Blocked("NEW_RECEIVER_HEALTH_FAILED")
 
-def rollback(backups):
-    ok = True
-    for name in (WRITER, RECEIVER):
-        if name in backups:
-            if run(["docker", "inspect", name], check=False).returncode == 0:
-                run(["docker", "rm", "-f", name], check=False)
-    for name in (RECEIVER, WRITER):
-        backup = backups.get(name)
-        if backup:
-            a = run(["docker", "rename", backup, name], check=False)
-            b = run(["docker", "start", name], check=False) if a.returncode == 0 else a
-            ok = ok and a.returncode == 0 and b.returncode == 0
-    return ok
+def rollback(backups, original, candidates):
+    """Restore only the recorded original IDs; never remove an unknown container."""
+    def existing(name):
+        result = run(["docker", "inspect", "--type", "container", name], check=False)
+        if result.returncode != 0:
+            return None
+        docs = json.loads(result.stdout)
+        need(isinstance(docs, list) and len(docs) == 1
+             and isinstance(docs[0], dict), "ROLLBACK_INSPECT_INVALID")
+        return docs[0]
+
+    try:
+        # Validate every rollback witness before performing ANY destructive action.
+        for name, backup in backups.items():
+            old = original[name]
+            saved = existing(backup)
+            need(saved is not None and saved.get("Id") == old.get("Id")
+                 and saved.get("Image") == old.get("Image"),
+                 "ROLLBACK_ORIGINAL_ID_MISMATCH")
+            current = existing(name)
+            need(current is None or (
+                candidates.get(name) is not None
+                and current.get("Id") == candidates[name]
+                and current.get("Id") != old.get("Id")),
+                "ROLLBACK_UNKNOWN_LIVE_CONTAINER")
+        for name in (WRITER, RECEIVER):
+            if name in backups:
+                current = existing(name)
+                if current is not None:
+                    need(current.get("Id") == candidates.get(name),
+                         "ROLLBACK_CANDIDATE_CHANGED")
+                    # Use exact IDs, not names, to avoid deleting a renamed original.
+                    run(["docker", "rm", "-f", candidates[name]])
+        for name in (RECEIVER, WRITER):
+            if name in backups:
+                old = original[name]
+                saved = existing(backups[name])
+                need(saved is not None and saved.get("Id") == old.get("Id")
+                     and saved.get("Image") == old.get("Image"),
+                     "ROLLBACK_ORIGINAL_CHANGED")
+                run(["docker", "rename", old["Id"], name])
+                if saved.get("State", {}).get("Running") is not True:
+                    run(["docker", "start", old["Id"]])
+                restored = inspect(name)
+                need(restored.get("Id") == old.get("Id")
+                     and restored.get("Image") == old.get("Image")
+                     and restored.get("State", {}).get("Running") is True,
+                     "ROLLBACK_RESTORE_UNVERIFIED")
+        return True
+    except Exception:
+        return False
 
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")
@@ -235,15 +279,16 @@ def main():
              "ROLLBACK_NAME_ALREADY_EXISTS")
     print("B2BLIVE_ORIGINAL_CONTAINERS_READY=YES", flush=True)
     backups = {}
+    candidates = {}
     try:
         for name in (WRITER, RECEIVER):
             backup = name.replace("-1", "-rollback-" + ref)
             run(["docker", "rename", name, backup])
             backups[name] = backup
             run(["docker", "stop", "--time", "20", backup], timeout=40)
-        start_new(RECEIVER, backups[RECEIVER], variables[RECEIVER])
+        start_new(RECEIVER, backups[RECEIVER], variables[RECEIVER], candidates)
         check_receiver()
-        start_new(WRITER, backups[WRITER], variables[WRITER])
+        start_new(WRITER, backups[WRITER], variables[WRITER], candidates)
         time.sleep(5)
         need(inspect(WRITER).get("State",{}).get("Running") is True,
              "NEW_WRITER_EXITED")
@@ -255,7 +300,7 @@ def main():
         print("B2BLIVE_ROLLBACK=NOT_NEEDED",flush=True)
         return 0
     except Exception:
-        good = rollback(backups)
+        good = rollback(backups, original, candidates)
         print("B2BLIVE_NEW_CONTAINERS=NO",flush=True)
         print("B2BLIVE_ROLLBACK="+("YES" if good else "FAILED"),flush=True)
         return 2

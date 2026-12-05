@@ -88,3 +88,23 @@ def test_rollback_restores_when_candidate_was_never_created(witness):
     assert cutover.rollback(backups, original, candidates)
     assert containers[name] == original[name]
     assert len([cmd for cmd in writes if cmd[1] == "rm"]) == 1
+
+
+def test_uncertain_unrecorded_rename_is_not_reported_as_rollback(witness):
+    original, candidates, backups, containers, writes = witness
+    del backups[cutover.RECEIVER]
+    del candidates[cutover.RECEIVER]
+    del containers[cutover.RECEIVER]
+    assert not cutover.rollback(backups, original, candidates)
+    assert writes == []
+
+
+def test_unmodified_original_is_preserved_during_partial_rollback(witness):
+    original, candidates, backups, containers, writes = witness
+    name = cutover.RECEIVER
+    del containers[backups.pop(name)]
+    del candidates[name]
+    containers[name] = original[name]
+    assert cutover.rollback(backups, original, candidates)
+    assert containers[name] == original[name]
+    assert all(original[name]["Id"] not in command for command in writes)

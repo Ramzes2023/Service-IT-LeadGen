@@ -161,3 +161,95 @@ def test_bad_baseline_config_prevents_all_builds(assembly, monkeypatch, bad_conf
     with pytest.raises(cutover.Blocked, match=code):
         cutover.prepare_classifier_candidates(stage, "1234567", expected, old, new)
     assert not any(cmd[1] in {"tag", "build", "start", "stop", "rename", "rm"} for cmd in commands)
+
+
+@pytest.mark.parametrize("drift", [None, "id", "image", "mount", "alias", "after"])
+def test_candidate_probe_pins_readonly_source(monkeypatch, drift):
+    old_id = "1" * 64
+    old_image = "sha256:" + "2" * 64
+    new_image = "sha256:" + "3" * 64
+    doc = {"Id": old_id, "Image": old_image,
+           "Mounts": [{"Destination": key, "RW": False}
+                      for key in cutover.MOUNTS[cutover.WRITER]]}
+    commands = []
+    monkeypatch.setattr(cutover, "validate_existing", lambda name: (doc, {}))
+    monkeypatch.setattr(cutover, "classifier_image_id", lambda image: image)
+    def fake_run(argv, **kwargs):
+        commands.append(argv)
+        if drift == "after":
+            doc["Id"] = "0"*64
+        return SimpleNamespace(stdout="PREWRITE_OK", returncode=0)
+    monkeypatch.setattr(cutover, "run", fake_run)
+    if drift == "id":
+        doc["Id"] = "0"*64
+    elif drift == "image":
+        doc["Image"] = "sha256:" + "0"*64
+    elif drift == "mount":
+        doc["Mounts"][0]["RW"] = True
+    elif drift == "alias":
+        new_image = cutover.IMAGE
+    if drift:
+        with pytest.raises(cutover.Blocked):
+            cutover.candidate_source_probe(old_id, old_image, new_image)
+        if drift != "after":
+            assert commands == []
+            return
+    else:
+        cutover.candidate_source_probe(old_id, old_image, new_image)
+    assert len(commands) == 1
+    argv = commands[0]
+    assert argv[:3] == ["docker", "run", "--rm"]
+    assert argv[argv.index("--volumes-from") + 1] == old_id + ":ro"
+    assert argv[argv.index("--pull") + 1] == "never"
+    assert "--read-only" in argv and new_image in argv and cutover.IMAGE not in argv
+    assert "positive_duplicate_control" in argv[-1]
+
+
+@pytest.mark.parametrize("failure", [None, "probe", "final"])
+def test_guarded_prepare_orders_gates_and_never_promotes(monkeypatch, failure):
+    expected = {cutover.RECEIVER: ("1"*64, "sha256:"+"2"*64),
+                cutover.WRITER: ("3"*64, "sha256:"+"4"*64)}
+    images = {cutover.RECEIVER: "sha256:"+"5"*64,
+              cutover.WRITER: "sha256:"+"6"*64}
+    ids = {cutover.RECEIVER: "7"*64, cutover.WRITER: "8"*64}
+    events = []
+    monkeypatch.setattr(cutover, "inspect", lambda name:
+                        {"Id": "9"*64, "State": {"Running": True}})
+    monkeypatch.setattr(cutover, "prepare_classifier_candidates",
+                        lambda *args: events.append("images") or images)
+    def proof(*args):
+        assert args == (*expected[cutover.WRITER], images[cutover.WRITER])
+        events.append("probe")
+        if failure == "probe":
+            raise cutover.Blocked("probe failure")
+    monkeypatch.setattr(cutover, "candidate_source_probe", proof)
+    def create(name, run_id, *args):
+        assert args == (*expected[name], images[name])
+        events.append("create:" + name)
+        return ids[name]
+    monkeypatch.setattr(cutover, "create_classifier_container_candidate", create)
+    monkeypatch.setattr(cutover, "verify_classifier_originals",
+                        lambda *args: events.append("originals"))
+    def verify(name, *args):
+        assert args == (*expected[name], ids[name], images[name])
+        events.append("verify:" + name)
+        if failure == "final":
+            raise cutover.Blocked("final failure")
+    monkeypatch.setattr(cutover, "verify_classifier_container_candidate", verify)
+    monkeypatch.setattr(cutover, "classifier_image_hash", lambda image: "b"*64)
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected Docker mutation")
+    monkeypatch.setattr(cutover, "run", unexpected)
+    args = (Path("."), "1234567", expected, "a"*64, "b"*64)
+    if failure:
+        with pytest.raises(cutover.Blocked):
+            cutover.prepare_guarded_classifier_release(*args)
+        if failure == "probe":
+            assert events == ["images", "probe"]
+        else:
+            assert events[-1] == "verify:" + cutover.RECEIVER
+    else:
+        assert cutover.prepare_guarded_classifier_release(*args) == (images, ids)
+        assert events == ["images", "probe", "create:"+cutover.RECEIVER,
+                          "create:"+cutover.WRITER, "originals",
+                          "verify:"+cutover.RECEIVER, "verify:"+cutover.WRITER]

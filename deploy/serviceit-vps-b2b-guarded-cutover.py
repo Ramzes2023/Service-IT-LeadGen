@@ -133,6 +133,10 @@ def validate_existing(name: str):
     return doc, environment(doc, name)
 
 def source_probe():
+    _positive_source_probe(IMAGE, WRITER)
+
+
+def _positive_source_probe(image_ref, volumes_ref):
     code = "\n".join((
         "import os,httpx",
         "from leadpilot.serviceit_b2b_positive_control import positive_duplicate_control",
@@ -144,12 +148,12 @@ def source_probe():
         "print('PREWRITE_OK')",
     ))
     r = run([
-        "docker", "run", "--rm", "--network", "host",
+        "docker", "run", "--rm", "--network", "host", "--pull", "never",
         "--user", "10001:10001", "--read-only",
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
-        "--volumes-from", WRITER,
+        "--volumes-from", volumes_ref + ":ro",
         "--env", "SERVICEIT_BITRIX_WEBHOOK_FILE=/run/secrets/serviceit_bitrix_webhook",
-        "--entrypoint", "python", IMAGE, "-c", code,
+        "--entrypoint", "python", image_ref, "-B", "-c", code,
     ], timeout=90)
     need(r.stdout.strip() == "PREWRITE_OK", "PREWRITE_SOURCE_ID_UNVERIFIED")
 
@@ -601,6 +605,62 @@ def create_classifier_container_candidate(name, run_id, original_id,
          "CLASSIFIER_CREATE_NAME_ID_DRIFT")
     return verify_classifier_container_candidate(
         name, original_id, original_image, candidate_id, candidate_image)
+
+
+def candidate_source_probe(original_id, original_image, candidate_image):
+    """Run the read-only Bitrix proof in the exact new writer image."""
+    need(isinstance(original_id, str)
+         and re.fullmatch(r"[a-f0-9]{64}", original_id) is not None
+         and all(isinstance(value, str)
+                 and re.fullmatch(r"sha256:[a-f0-9]{64}", value)
+                 for value in (original_image, candidate_image))
+         and original_image != candidate_image,
+         "CLASSIFIER_PROBE_INPUT_INVALID")
+
+    def attest():
+        doc, _ = validate_existing(WRITER)
+        need(doc.get("Id") == original_id and doc.get("Image") == original_image
+             and classifier_image_id(candidate_image) == candidate_image,
+             "CLASSIFIER_PROBE_ID_DRIFT")
+        mounts = doc.get("Mounts", [])
+        need(all(sum(1 for item in mounts
+                     if item.get("Destination") == key and item.get("RW") is False) == 1
+                 for key in MOUNTS[WRITER]),
+             "CLASSIFIER_PROBE_SECRET_MOUNT_UNSAFE")
+
+    attest()
+    _positive_source_probe(candidate_image, original_id)
+    attest()
+
+
+def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha):
+    """Compose the pre-cutover gates; no worker start or live replacement.
+
+    Writes new local images and pristine candidate containers only.
+    A separate fresh queue/snapshot gate is still required.
+    """
+    core = inspect(CORE)
+    core_id = core.get("Id")
+    need(isinstance(core_id, str) and re.fullmatch(r"[a-f0-9]{64}", core_id)
+         and core.get("State", {}).get("Running") is True,
+         "CLASSIFIER_PREP_CORE_UNHEALTHY")
+    images = prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha)
+    candidate_source_probe(*expected[WRITER], images[WRITER])
+    containers = {}
+    for name in (RECEIVER, WRITER):
+        containers[name] = create_classifier_container_candidate(
+            name, run_id, *expected[name], images[name])
+    verify_classifier_originals(expected, old_sha)
+    for name in (RECEIVER, WRITER):
+        verify_classifier_container_candidate(
+            name, *expected[name], containers[name], images[name])
+        need(classifier_image_hash(images[name]) == new_sha,
+             "CLASSIFIER_PREP_FINAL_SOURCE_DRIFT")
+    current = inspect(CORE)
+    need(current.get("Id") == core_id
+         and current.get("State", {}).get("Running") is True,
+         "CLASSIFIER_PREP_CORE_CHANGED")
+    return images, containers
 
 
 def main():

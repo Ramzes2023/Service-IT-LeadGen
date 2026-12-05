@@ -204,6 +204,16 @@ def rollback(backups, original, candidates):
         return docs[0]
 
     try:
+        # If rename failed with an uncertain result, an unrecorded original
+        # must still be present under its original name; never claim recovery
+        # solely because there were no recorded backups.
+        for name, old in original.items():
+            if name not in backups:
+                current = existing(name)
+                need(current is not None and current.get("Id") == old.get("Id")
+                     and current.get("Image") == old.get("Image")
+                     and current.get("State", {}).get("Running") is True,
+                     "ROLLBACK_UNRECORDED_ORIGINAL_UNVERIFIED")
         # Validate every rollback witness before performing ANY destructive action.
         for name, backup in backups.items():
             old = original[name]
@@ -283,9 +293,12 @@ def main():
     try:
         for name in (WRITER, RECEIVER):
             backup = name.replace("-1", "-rollback-" + ref)
-            run(["docker", "rename", name, backup])
+            old_id = original[name]["Id"]
+            run(["docker", "rename", old_id, backup])
             backups[name] = backup
-            run(["docker", "stop", "--time", "20", backup], timeout=40)
+            need(inspect(backup).get("Id") == old_id,
+                 "ROLLBACK_SNAPSHOT_ID_DRIFT")
+            run(["docker", "stop", "--time", "20", old_id], timeout=40)
         start_new(RECEIVER, backups[RECEIVER], variables[RECEIVER], candidates)
         check_receiver()
         start_new(WRITER, backups[WRITER], variables[WRITER], candidates)

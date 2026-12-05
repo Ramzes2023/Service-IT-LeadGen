@@ -234,6 +234,29 @@ def atomic_write(path, data):
             pass
 
 
+def persist_service_profile_rollback(stage, old_pin, manifest):
+    """Persist private, versioned rollback material before changing the live pin.
+
+    Exclusive creation makes an interrupted/reused run fail closed. No secret
+    environment or compose config dump is included in the manifest.
+    """
+    for name, data in (
+        ("rollback.compose.yml", old_pin),
+        ("rollback.json", json.dumps(manifest, sort_keys=True) + "\n"),
+    ):
+        path = stage / name
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf8") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def pending_source_writes():
     code = """
 import os
@@ -377,6 +400,20 @@ def run(run_id, new_hashes, old_hashes, *, files=FILES, release="v37"):
                 "from leadpilot.serviceit_vps_worker import INTERVAL_SECONDS;print(INTERVAL_SECONDS)"])
                 == "300", "FIVE_MINUTE_CADENCE_REQUIRED")
             old_image = image(CORE)
+            original_core_id = None
+            if release == "service-profile":
+                original_core_id = output(["docker", "inspect", "-f", "{{.Id}}", CORE])
+                require(re.fullmatch(r"[0-9a-f]{64}", original_core_id),
+                        "SERVICE_PROFILE_ORIGINAL_CONTAINER_INVALID")
+                old_image_sha = output([
+                    "docker", "run", "--rm", "--network", "none", "--pull", "never",
+                    "--read-only", "--cap-drop", "ALL", "--user", "10001:10001",
+                    "--entrypoint", "python", old_image, "-B", "-c",
+                    "import hashlib;from pathlib import Path;"
+                    "print(hashlib.sha256(Path('/app/leadpilot/b2b_email_opportunity_bridge.py').read_bytes()).hexdigest())",
+                ])
+                require(old_image_sha == old_hashes[0],
+                        "SERVICE_PROFILE_ORIGINAL_IMAGE_SOURCE_DRIFT")
             actual_env = env_of(CORE)
             require(all(actual_env.get(k) == v for k, v in GATES.items()),
                     "MIRROR_PRIVACY_OR_RESEARCH_GATES_MISSING")
@@ -576,6 +613,23 @@ print('V37_OFFLINE_SMOKE_PASS')
                     "MIRROR_ADJACENT_COMPOSE_DRIFT")
             require(pending_source_writes() == 0,
                     "PENDING_AI_OR_CRM_WRITE_NO_RESTART")
+            if release == "service-profile":
+                require(output(["docker", "inspect", "-f", "{{.Id}}", CORE])
+                        == original_core_id and image(CORE) == old_image
+                        and runtime_shas(files) == old_hashes and healthy(CORE)
+                        and PIN.read_text("utf8") == old_pin
+                        and env_of(CORE) == actual_env
+                        and output(["docker", "image", "inspect", "-f", "{{.Id}}", baseline])
+                        == old_image,
+                        "SERVICE_PROFILE_ORIGINAL_CHANGED_DURING_BUILD")
+                persist_service_profile_rollback(stage, old_pin, {
+                    "version": 1, "run_id": run_id, "container_id": original_core_id,
+                    "old_image": old_image, "old_source_sha256": old_hashes[0],
+                    "candidate_image": next_image, "candidate_source_sha256": new_hashes[0],
+                    "rollback_tag": baseline,
+                    "old_pin_sha256": hashlib.sha256(old_pin.encode("utf8")).hexdigest(),
+                })
+                print(label + "_ROLLBACK_MANIFEST=YES", flush=True)
             atomic_write(PIN, next_pin)
             altered = True
             call(compose(paths, "up", "-d", "--no-deps", "--no-build",

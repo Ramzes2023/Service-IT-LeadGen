@@ -7,6 +7,7 @@ read-only Bitrix source identity check before old containers are stopped.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -150,7 +151,7 @@ def source_probe():
     ], timeout=90)
     need(r.stdout.strip() == "PREWRITE_OK", "PREWRITE_SOURCE_ID_UNVERIFIED")
 
-def start_new(name: str, former: str, variables: dict):
+def start_new(name: str, former: str, variables: dict, candidates: dict):
     receiver = name == RECEIVER
     args = [
         "docker", "run", "-d", "--name", name, "--network", "host",
@@ -169,8 +170,14 @@ def start_new(name: str, former: str, variables: dict):
               "--host", "127.0.0.1", "--port", "18781",
               "--workers", "1", "--no-access-log"]
              if receiver else ["-m", "leadpilot.serviceit_vps_b2b_bridge"])
-    run(args, timeout=50)
-    need(inspect(name).get("State", {}).get("Running") is True,
+    result = run(args, timeout=50)
+    candidate_id = result.stdout.strip()
+    need(re.fullmatch(r"[a-f0-9]{64}", candidate_id) is not None,
+         "NEW_CONTAINER_ID_UNVERIFIED")
+    candidates[name] = candidate_id
+    current = inspect(name)
+    need(current.get("Id") == candidate_id
+         and current.get("State", {}).get("Running") is True,
          "NEW_CONTAINER_NOT_RUNNING")
 
 def check_receiver():
@@ -186,19 +193,215 @@ def check_receiver():
             time.sleep(2)
     raise Blocked("NEW_RECEIVER_HEALTH_FAILED")
 
-def rollback(backups):
-    ok = True
-    for name in (WRITER, RECEIVER):
-        if name in backups:
-            if run(["docker", "inspect", name], check=False).returncode == 0:
-                run(["docker", "rm", "-f", name], check=False)
-    for name in (RECEIVER, WRITER):
-        backup = backups.get(name)
-        if backup:
-            a = run(["docker", "rename", backup, name], check=False)
-            b = run(["docker", "start", name], check=False) if a.returncode == 0 else a
-            ok = ok and a.returncode == 0 and b.returncode == 0
-    return ok
+def rollback(backups, original, candidates):
+    """Restore only the recorded original IDs; never remove an unknown container."""
+    def existing(name):
+        result = run(["docker", "inspect", "--type", "container", name], check=False)
+        if result.returncode != 0:
+            return None
+        docs = json.loads(result.stdout)
+        need(isinstance(docs, list) and len(docs) == 1
+             and isinstance(docs[0], dict), "ROLLBACK_INSPECT_INVALID")
+        return docs[0]
+
+    try:
+        # If rename failed with an uncertain result, an unrecorded original
+        # must still be present under its original name; never claim recovery
+        # solely because there were no recorded backups.
+        for name, old in original.items():
+            if name not in backups:
+                current = existing(name)
+                need(current is not None and current.get("Id") == old.get("Id")
+                     and current.get("Image") == old.get("Image")
+                     and current.get("State", {}).get("Running") is True,
+                     "ROLLBACK_UNRECORDED_ORIGINAL_UNVERIFIED")
+        # Validate every rollback witness before performing ANY destructive action.
+        for name, backup in backups.items():
+            old = original[name]
+            saved = existing(backup)
+            need(saved is not None and saved.get("Id") == old.get("Id")
+                 and saved.get("Image") == old.get("Image"),
+                 "ROLLBACK_ORIGINAL_ID_MISMATCH")
+            current = existing(name)
+            need(current is None or (
+                candidates.get(name) is not None
+                and current.get("Id") == candidates[name]
+                and current.get("Id") != old.get("Id")),
+                "ROLLBACK_UNKNOWN_LIVE_CONTAINER")
+        for name in (WRITER, RECEIVER):
+            if name in backups:
+                current = existing(name)
+                if current is not None:
+                    need(current.get("Id") == candidates.get(name),
+                         "ROLLBACK_CANDIDATE_CHANGED")
+                    # Use exact IDs, not names, to avoid deleting a renamed original.
+                    run(["docker", "rm", "-f", candidates[name]])
+        for name in (RECEIVER, WRITER):
+            if name in backups:
+                old = original[name]
+                saved = existing(backups[name])
+                need(saved is not None and saved.get("Id") == old.get("Id")
+                     and saved.get("Image") == old.get("Image"),
+                     "ROLLBACK_ORIGINAL_CHANGED")
+                run(["docker", "rename", old["Id"], name])
+                if saved.get("State", {}).get("Running") is not True:
+                    run(["docker", "start", old["Id"]])
+                restored = inspect(name)
+                need(restored.get("Id") == old.get("Id")
+                     and restored.get("Image") == old.get("Image")
+                     and restored.get("State", {}).get("Running") is True,
+                     "ROLLBACK_RESTORE_UNVERIFIED")
+        return True
+    except Exception:
+        return False
+
+
+CLASSIFIER = "b2b_email_opportunity_bridge.py"
+CLASSIFIER_ROLES = {RECEIVER: "receiver", WRITER: "writer"}
+CLASSIFIER_HASH_CODE = (
+    "import hashlib;from pathlib import Path;"
+    "print(hashlib.sha256(Path('/app/leadpilot/b2b_email_opportunity_bridge.py').read_bytes()).hexdigest())"
+)
+
+
+def classifier_image_hash(image_id):
+    return run([
+        "docker", "run", "--rm", "--network", "none", "--pull", "never",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "10001:10001", "--entrypoint", "python",
+        image_id, "-B", "-c", CLASSIFIER_HASH_CODE,
+    ], timeout=90).stdout.strip()
+
+
+def classifier_image_id(ref):
+    return run(["docker", "image", "inspect", "-f", "{{.Id}}", ref]).stdout.strip()
+
+
+def classifier_layers(ref):
+    layers = json.loads(run([
+        "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", ref,
+    ]).stdout)
+    need(isinstance(layers, list) and bool(layers)
+         and all(isinstance(layer, str)
+                 and re.fullmatch(r"sha256:[a-f0-9]{64}", layer) for layer in layers),
+         "CLASSIFIER_IMAGE_LAYERS_UNVERIFIED")
+    return layers
+
+
+def classifier_image_runtime_config(ref):
+    """Return image defaults in memory only; never emit values in diagnostics."""
+    try:
+        config = json.loads(run([
+            "docker", "image", "inspect", "-f", "{{json .Config}}", ref,
+        ]).stdout)
+    except (ValueError, TypeError):
+        raise Blocked("CLASSIFIER_IMAGE_CONFIG_UNVERIFIED") from None
+    need(isinstance(config, dict) and bool(config),
+         "CLASSIFIER_IMAGE_CONFIG_UNVERIFIED")
+    # Legacy Image is a parent-reference field, not a launch default.
+    config.pop("Image", None)
+    need(config.get("OnBuild") in (None, []),
+         "CLASSIFIER_IMAGE_ONBUILD_UNSAFE")
+    return config
+
+
+def verify_classifier_originals(expected, old_sha):
+    """Check both audited live IDs and their immutable local image bytes."""
+    for name in CLASSIFIER_ROLES:
+        container_id, image_id = expected[name]
+        live = inspect(name)
+        need(live.get("Id") == container_id and live.get("Image") == image_id
+             and live.get("State", {}).get("Running") is True,
+             "CLASSIFIER_ORIGINAL_ID_DRIFT")
+        need(classifier_image_id(image_id) == image_id,
+             "CLASSIFIER_ORIGINAL_IMAGE_DRIFT")
+        live_sha = run([
+            "docker", "exec", container_id, "python", "-B", "-c", CLASSIFIER_HASH_CODE,
+        ], timeout=60).stdout.strip()
+        need(live_sha == old_sha and classifier_image_hash(image_id) == old_sha,
+             "CLASSIFIER_ORIGINAL_SOURCE_DRIFT")
+
+
+def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
+    """Build role-specific candidates only; never stop, rename or start live services.
+
+    The caller must supply independently audited container/image IDs and exact
+    reviewed file hashes. This helper is not a promotion or a production gate:
+    the existing guarded workflow must still attest current config, queue,
+    rollback and candidate behavior before any cutover.
+    """
+    need(re.fullmatch(r"[0-9]{7,16}", run_id) is not None
+         and all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (old_sha, new_sha))
+         and old_sha != new_sha, "CLASSIFIER_RELEASE_INPUT_INVALID")
+    need(set(expected) == set(CLASSIFIER_ROLES)
+         and all(isinstance(value, tuple) and len(value) == 2
+                 and re.fullmatch(r"[a-f0-9]{64}", value[0])
+                 and re.fullmatch(r"sha256:[a-f0-9]{64}", value[1])
+                 for value in expected.values())
+         and len({value[0] for value in expected.values()}) == len(CLASSIFIER_ROLES),
+         "CLASSIFIER_BASELINE_INPUT_INVALID")
+    stage = Path(stage)
+    source = stage / CLASSIFIER
+    need(stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid()
+         and stage.stat().st_mode & 0o077 == 0
+         and source.is_file() and not source.is_symlink()
+         and source.stat().st_uid == os.geteuid()
+         and 0 < source.stat().st_size <= 190000,
+         "CLASSIFIER_STAGE_UNTRUSTED")
+    data = source.read_bytes()
+    need(hashlib.sha256(data).hexdigest() == new_sha,
+         "CLASSIFIER_STAGED_SOURCE_DRIFT")
+    verify_classifier_originals(expected, old_sha)
+    baseline_configs = {name: classifier_image_runtime_config(expected[name][1])
+                        for name in CLASSIFIER_ROLES}
+    tags = {}
+    for name, role in CLASSIFIER_ROLES.items():
+        baseline = f"serviceit-b2b-{role}:classifier-base-{run_id}"
+        target = f"serviceit-b2b-{role}:classifier-candidate-{run_id}"
+        for tag in (baseline, target):
+            need(run(["docker", "image", "inspect", tag], check=False).returncode != 0,
+                 "CLASSIFIER_RELEASE_TAG_ALREADY_EXISTS")
+        tags[name] = (baseline, target)
+
+    candidates = {}
+    for name, role in CLASSIFIER_ROLES.items():
+        _, image_id = expected[name]
+        baseline, target = tags[name]
+        build = stage / ("classifier-build-" + role)
+        build.mkdir(mode=0o700, exist_ok=False)
+        (build / CLASSIFIER).write_bytes(data)
+        dockerfile = build / "Dockerfile"
+        dockerfile.write_text(
+            "FROM " + baseline + "\nCOPY --chmod=0444 " + CLASSIFIER
+            + " /app/leadpilot/" + CLASSIFIER + "\n", encoding="utf-8")
+        base_layers = classifier_layers(image_id)
+        run(["docker", "tag", image_id, baseline])
+        need(classifier_image_id(baseline) == image_id,
+             "CLASSIFIER_BASE_TAG_DRIFT")
+        run(["docker", "build", "--network", "none", "--pull=false", "--no-cache",
+             "--tag", target, "-f", str(dockerfile), str(build)], timeout=250)
+        candidate = classifier_image_id(target)
+        need(re.fullmatch(r"sha256:[a-f0-9]{64}", candidate) is not None
+             and candidate != image_id and classifier_image_id(baseline) == image_id,
+             "CLASSIFIER_CANDIDATE_ID_UNVERIFIED")
+        layers = classifier_layers(candidate)
+        need(len(layers) == len(base_layers) + 1 and layers[:-1] == base_layers,
+             "CLASSIFIER_CANDIDATE_PARENT_DRIFT")
+        need(classifier_image_runtime_config(candidate) == baseline_configs[name],
+             "CLASSIFIER_CANDIDATE_CONFIG_DRIFT")
+        need(classifier_image_hash(candidate) == new_sha,
+             "CLASSIFIER_CANDIDATE_SOURCE_DRIFT")
+        candidates[name] = candidate
+    verify_classifier_originals(expected, old_sha)
+    for name, (_, target) in tags.items():
+        need(classifier_image_id(target) == candidates[name],
+             "CLASSIFIER_CANDIDATE_TAG_DRIFT")
+        need(classifier_image_runtime_config(expected[name][1]) == baseline_configs[name]
+             and classifier_image_runtime_config(candidates[name]) == baseline_configs[name],
+             "CLASSIFIER_CANDIDATE_CONFIG_DRIFT")
+    return candidates
+
 
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")
@@ -235,15 +438,19 @@ def main():
              "ROLLBACK_NAME_ALREADY_EXISTS")
     print("B2BLIVE_ORIGINAL_CONTAINERS_READY=YES", flush=True)
     backups = {}
+    candidates = {}
     try:
         for name in (WRITER, RECEIVER):
             backup = name.replace("-1", "-rollback-" + ref)
-            run(["docker", "rename", name, backup])
+            old_id = original[name]["Id"]
+            run(["docker", "rename", old_id, backup])
             backups[name] = backup
-            run(["docker", "stop", "--time", "20", backup], timeout=40)
-        start_new(RECEIVER, backups[RECEIVER], variables[RECEIVER])
+            need(inspect(backup).get("Id") == old_id,
+                 "ROLLBACK_SNAPSHOT_ID_DRIFT")
+            run(["docker", "stop", "--time", "20", old_id], timeout=40)
+        start_new(RECEIVER, backups[RECEIVER], variables[RECEIVER], candidates)
         check_receiver()
-        start_new(WRITER, backups[WRITER], variables[WRITER])
+        start_new(WRITER, backups[WRITER], variables[WRITER], candidates)
         time.sleep(5)
         need(inspect(WRITER).get("State",{}).get("Running") is True,
              "NEW_WRITER_EXITED")
@@ -255,7 +462,7 @@ def main():
         print("B2BLIVE_ROLLBACK=NOT_NEEDED",flush=True)
         return 0
     except Exception:
-        good = rollback(backups)
+        good = rollback(backups, original, candidates)
         print("B2BLIVE_NEW_CONTAINERS=NO",flush=True)
         print("B2BLIVE_ROLLBACK="+("YES" if good else "FAILED"),flush=True)
         return 2

@@ -41,7 +41,11 @@ def assembly(tmp_path, monkeypatch):
                 assert not kwargs.get("check", True)
                 return SimpleNamespace(returncode=1, stdout="")
             iid, layers, _ = images[ref]
-            result = json.dumps(layers) if "{{json .RootFS.Layers}}" in argv else iid
+            if "{{json .Config}}" in argv:
+                result = json.dumps({"User": "10001:10001", "Env": ["SAFE_DEFAULT=1"],
+                                     "Entrypoint": ["python"], "OnBuild": None})
+            else:
+                result = json.dumps(layers) if "{{json .RootFS.Layers}}" in argv else iid
             return SimpleNamespace(returncode=0, stdout=result)
         if operation == "exec":
             return SimpleNamespace(returncode=0, stdout=old_sha)
@@ -117,3 +121,43 @@ def test_wrong_candidate_parent_cannot_pass(assembly, monkeypatch):
     monkeypatch.setattr(cutover, "run", altered_run)
     with pytest.raises(cutover.Blocked, match="CLASSIFIER_CANDIDATE_PARENT_DRIFT"):
         cutover.prepare_classifier_candidates(stage, "1234567", expected, old, new)
+
+
+@pytest.mark.parametrize("changed", ["Env", "Entrypoint", "Healthcheck"])
+def test_candidate_image_runtime_config_drift_blocks_release(assembly, monkeypatch, changed):
+    stage, expected, old, new, _, _, commands = assembly
+    original_run = cutover.run
+
+    def altered_run(argv, **kwargs):
+        result = original_run(argv, **kwargs)
+        if "{{json .Config}}" in argv and argv[-1] in {"sha256:" + "8"*64, "sha256:" + "9"*64}:
+            config = json.loads(result.stdout)
+            config[changed] = ["unexpected"]
+            result.stdout = json.dumps(config)
+        return result
+
+    monkeypatch.setattr(cutover, "run", altered_run)
+    with pytest.raises(cutover.Blocked, match="CLASSIFIER_CANDIDATE_CONFIG_DRIFT"):
+        cutover.prepare_classifier_candidates(stage, "1234567", expected, old, new)
+    assert not any(cmd[1] in {"start", "stop", "rename", "rm"} for cmd in commands)
+
+
+@pytest.mark.parametrize("bad_config,code", [
+    ('{"OnBuild":["RUN false"]}', "CLASSIFIER_IMAGE_ONBUILD_UNSAFE"),
+    ('not-json', "CLASSIFIER_IMAGE_CONFIG_UNVERIFIED"),
+    ('{}', "CLASSIFIER_IMAGE_CONFIG_UNVERIFIED"),
+])
+def test_bad_baseline_config_prevents_all_builds(assembly, monkeypatch, bad_config, code):
+    stage, expected, old, new, _, _, commands = assembly
+    original_run = cutover.run
+
+    def altered_run(argv, **kwargs):
+        result = original_run(argv, **kwargs)
+        if "{{json .Config}}" in argv and argv[-1] == expected[cutover.WRITER][1]:
+            result.stdout = bad_config
+        return result
+
+    monkeypatch.setattr(cutover, "run", altered_run)
+    with pytest.raises(cutover.Blocked, match=code):
+        cutover.prepare_classifier_candidates(stage, "1234567", expected, old, new)
+    assert not any(cmd[1] in {"tag", "build", "start", "stop", "rename", "rm"} for cmd in commands)

@@ -288,6 +288,23 @@ def classifier_layers(ref):
     return layers
 
 
+def classifier_image_runtime_config(ref):
+    """Return image defaults in memory only; never emit values in diagnostics."""
+    try:
+        config = json.loads(run([
+            "docker", "image", "inspect", "-f", "{{json .Config}}", ref,
+        ]).stdout)
+    except (ValueError, TypeError):
+        raise Blocked("CLASSIFIER_IMAGE_CONFIG_UNVERIFIED") from None
+    need(isinstance(config, dict) and bool(config),
+         "CLASSIFIER_IMAGE_CONFIG_UNVERIFIED")
+    # Legacy Image is a parent-reference field, not a launch default.
+    config.pop("Image", None)
+    need(config.get("OnBuild") in (None, []),
+         "CLASSIFIER_IMAGE_ONBUILD_UNSAFE")
+    return config
+
+
 def verify_classifier_originals(expected, old_sha):
     """Check both audited live IDs and their immutable local image bytes."""
     for name in CLASSIFIER_ROLES:
@@ -336,6 +353,8 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
     need(hashlib.sha256(data).hexdigest() == new_sha,
          "CLASSIFIER_STAGED_SOURCE_DRIFT")
     verify_classifier_originals(expected, old_sha)
+    baseline_configs = {name: classifier_image_runtime_config(expected[name][1])
+                        for name in CLASSIFIER_ROLES}
     tags = {}
     for name, role in CLASSIFIER_ROLES.items():
         baseline = f"serviceit-b2b-{role}:classifier-base-{run_id}"
@@ -369,6 +388,8 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
         layers = classifier_layers(candidate)
         need(len(layers) == len(base_layers) + 1 and layers[:-1] == base_layers,
              "CLASSIFIER_CANDIDATE_PARENT_DRIFT")
+        need(classifier_image_runtime_config(candidate) == baseline_configs[name],
+             "CLASSIFIER_CANDIDATE_CONFIG_DRIFT")
         need(classifier_image_hash(candidate) == new_sha,
              "CLASSIFIER_CANDIDATE_SOURCE_DRIFT")
         candidates[name] = candidate
@@ -376,6 +397,9 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
     for name, (_, target) in tags.items():
         need(classifier_image_id(target) == candidates[name],
              "CLASSIFIER_CANDIDATE_TAG_DRIFT")
+        need(classifier_image_runtime_config(expected[name][1]) == baseline_configs[name]
+             and classifier_image_runtime_config(candidates[name]) == baseline_configs[name],
+             "CLASSIFIER_CANDIDATE_CONFIG_DRIFT")
     return candidates
 
 

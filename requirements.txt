@@ -5,3 +5,5 @@ httpx>=0.27,<1
 defusedxml>=0.7.1,<1
 cryptography>=43,<47
 libarchive-c==5.3
+# Keep FastAPI telemetry compatible with the last passing B2B receiver CI.
+opentelemetry-api==1.45.3

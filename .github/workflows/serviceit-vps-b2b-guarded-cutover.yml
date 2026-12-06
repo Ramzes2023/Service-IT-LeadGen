@@ -2,6 +2,8 @@ name: ServiceIT B2B VPS live two-service guarded cutover
 on:
   issue_comment:
     types: [created]
+  push:
+    branches: [backup/b2b-dec02-explicit-it-classifier]
   workflow_dispatch:
     inputs:
       audit_run_id:
@@ -20,18 +22,18 @@ permissions:
   contents: read
   issues: write
 concurrency:
-  group: serviceit-b2b-native-guarded-cutover
+  group: ${{ github.event_name == 'issue_comment' && 'serviceit-b2b-native-guarded-cutover' || 'serviceit-b2b-classifier-readonly-rehearsal' }}
   cancel-in-progress: false
 jobs:
   classifier-plan-rehearsal:
     # Deliberately separate from production apply. No SSH or environment secrets.
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'push') &&
       github.repository == 'Ramzes2023/Service-IT-LeadGen' &&
       github.actor == 'Ramzes2023' &&
       github.ref == 'refs/heads/backup/b2b-dec02-explicit-it-classifier'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     permissions:
       contents: read
       actions: read

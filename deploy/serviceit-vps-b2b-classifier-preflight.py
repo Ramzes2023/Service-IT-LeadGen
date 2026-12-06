@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -133,18 +134,56 @@ def jobs_doc(run_id, attempt):
     return api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
 
 
+def discover_run(workflow, head, branch, event):
+    """Select the most recently updated matching run; never fall back past a failure."""
+    query = urlencode({"head_sha": head, "branch": branch, "event": event, "per_page": 20})
+    doc = api(f"actions/workflows/{workflow[0]}/runs?{query}")
+    runs = doc.get("workflow_runs")
+    need(isinstance(runs, list), "RUN_DISCOVERY_INVALID")
+    matches = [r for r in runs if r.get("head_sha") == head
+               and r.get("head_branch") == branch and r.get("event") == event
+               and r.get("workflow_id") == workflow[0]]
+    if not matches:
+        return None
+    return max(matches, key=lambda r: (epoch(r["updated_at"]), number(str(r["id"]))))
+
+
+def discover_ci(head):
+    # This is a separate read-only workflow, not a job inside either CI run.
+    # A failed run cannot be silently replaced with an older successful one.
+    deadline = time.monotonic() + 480
+    while True:
+        docs = [discover_run(w, head, BRANCH, "push") for w in CI]
+        for doc in docs:
+            if doc and doc.get("status") == "completed":
+                need(doc.get("conclusion") == "success", "DISCOVERED_CI_FAILED")
+        if all(doc and doc.get("status") == "completed" for doc in docs):
+            return [number(str(doc["id"])) for doc in docs]
+        need(time.monotonic() < deadline, "DISCOVERED_CI_TIMEOUT")
+        time.sleep(10)
+
+
 def main():
     head = sha(os.environ["GITHUB_SHA"])
     run_id = number(os.environ["GITHUB_RUN_ID"])
+    event = os.environ.get("GITHUB_EVENT_NAME")
     need(os.environ.get("GITHUB_REPOSITORY") == REPO
          and os.environ.get("GITHUB_REF") == "refs/heads/" + BRANCH
-         and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+         and event in ("workflow_dispatch", "push")
          and os.environ.get("GITHUB_ACTOR") == OWNER, "REHEARSAL_SCOPE_INVALID")
     need(command(["git", "rev-parse", "HEAD"]).decode().strip() == head
          and ref(BRANCH) == head, "CANDIDATE_MOVED")
     old = ref("main")
     need(old != head, "CANDIDATE_EQUALS_MAIN")
-    audit_id = number(os.environ["AUDIT_RUN_ID"])
+    if event == "push":
+        ci_ids = discover_ci(head)
+        need(ref("main") == old and ref(BRANCH) == head, "REF_MOVED_DURING_CI")
+        selected = discover_run(AUDIT, old, "main", "issue_comment")
+        need(selected is not None, "AUDIT_NOT_FOUND")
+        audit_id = number(str(selected["id"]))
+    else:
+        ci_ids = [number(os.environ[k]) for k in ("TESTS_RUN_ID", "POSTGRES_RUN_ID")]
+        audit_id = number(os.environ["AUDIT_RUN_ID"])
     audit = run_doc(audit_id)
     attempt = validate_run(audit, audit_id, AUDIT, old, "main", "issue_comment")
     jobs = validate_jobs(jobs_doc(audit_id, attempt), audit_id, attempt, old, 1, {"audit"})
@@ -161,8 +200,7 @@ def main():
     log = command(["gh", "api", f"repos/{REPO}/actions/jobs/{job['id']}/logs"]).decode("utf-8")
     status = extract_status(log, started, completed)
     validated_ci = []
-    for env_key, workflow in zip(("TESTS_RUN_ID", "POSTGRES_RUN_ID"), CI):
-        ci_id = number(os.environ[env_key])
+    for ci_id, workflow in zip(ci_ids, CI):
         ci_attempt = validate_run(run_doc(ci_id), ci_id, workflow, head, BRANCH, "push")
         validate_jobs(jobs_doc(ci_id, ci_attempt), ci_id, ci_attempt, head,
                       workflow[2], workflow[3])

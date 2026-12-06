@@ -95,3 +95,33 @@ def test_missing_record_and_time_window():
         pre.extract_status(stdout(data), START, END)
     with pytest.raises(ValueError):
         pre.extract_status(stdout(records()), END, END + 1)
+
+
+def test_discovery_uses_exact_head_and_latest_attempt(monkeypatch):
+    docs = [
+        dict(id=12345678, head_sha=HEAD, head_branch=pre.BRANCH, event="push",
+             workflow_id=pre.CI[0][0], updated_at="2026-12-06T14:00:00Z",
+             status="completed", conclusion="success"),
+        dict(id=12345679, head_sha=HEAD, head_branch=pre.BRANCH, event="push",
+             workflow_id=pre.CI[0][0], updated_at="2026-12-06T14:01:00Z",
+             status="completed", conclusion="failure"),
+        dict(id=12345680, head_sha="b" * 40, head_branch=pre.BRANCH, event="push",
+             workflow_id=pre.CI[0][0], updated_at="2026-12-06T14:02:00Z"),
+    ]
+    monkeypatch.setattr(pre, "api", lambda path: {"workflow_runs": docs})
+    assert pre.discover_run(pre.CI[0], HEAD, pre.BRANCH, "push")["id"] == 12345679
+    assert pre.discover_run(pre.CI[1], HEAD, pre.BRANCH, "push") is None
+
+
+def test_discover_ci_fails_closed(monkeypatch):
+    monkeypatch.setattr(pre, "discover_run", lambda *args: {
+        "id": 12345678, "status": "completed", "conclusion": "failure"})
+    with pytest.raises(ValueError, match="DISCOVERED_CI_FAILED"):
+        pre.discover_ci(HEAD)
+
+
+def test_discover_ci_returns_only_successful_ids(monkeypatch):
+    monkeypatch.setattr(pre, "discover_run", lambda workflow, *args: {
+        "id": 12345678 if workflow == pre.CI[0] else 12345679,
+        "status": "completed", "conclusion": "success"})
+    assert pre.discover_ci(HEAD) == [12345678, 12345679]

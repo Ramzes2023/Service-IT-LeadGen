@@ -832,6 +832,222 @@ def snapshot_classifier_release(stage, run_id, expected, images, containers,
     return manifest
 
 
+
+def switch_guarded_classifier_release(stage, run_id, expected, images, containers,
+                                      old_sha, new_sha, backup_sha):
+    """Promote only prepared exact-ID containers; preserve all rollback evidence.
+
+    The caller must have independently verified the existing release gate,
+    watchdog/concurrency fencing, and exact-head CI. This function is not yet
+    called by main() or the deployed workflow. Never replay B2B or restore PG.
+    """
+    stage = Path(stage)
+    need(re.fullmatch(r"[0-9]{7,16}", run_id) is not None
+         and set(expected) == set(images) == set(containers) == set(CLASSIFIER_ROLES)
+         and all(re.fullmatch(r"[a-f0-9]{64}", digest) for digest in
+                 (old_sha, new_sha, backup_sha))
+         and old_sha != new_sha,
+         "CLASSIFIER_SWITCH_INPUT_INVALID")
+    ids = [expected[name][0] for name in CLASSIFIER_ROLES] + list(containers.values())
+    need(len(set(ids)) == 4 and all(re.fullmatch(r"[a-f0-9]{64}", i) for i in ids)
+         and all(re.fullmatch(r"sha256:[a-f0-9]{64}", expected[name][1])
+                 and re.fullmatch(r"sha256:[a-f0-9]{64}", images[name])
+                 and expected[name][1] != images[name] for name in CLASSIFIER_ROLES),
+         "CLASSIFIER_SWITCH_ID_INVALID")
+    backup_names = {name: name.removesuffix("-1") + "-rollback-" + run_id
+                    for name in CLASSIFIER_ROLES}
+    candidate_names = {name: name.removesuffix("-1") + "-classifier-candidate-" + run_id
+                       for name in CLASSIFIER_ROLES}
+    manifest = stage / ("rollback-" + run_id + ".json")
+    need(stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid() and stage.stat().st_mode & 0o077 == 0
+         and manifest.is_file() and not manifest.is_symlink()
+         and manifest.stat().st_uid == os.geteuid()
+         and manifest.stat().st_mode & 0o077 == 0
+         and 0 < manifest.stat().st_size <= 20000,
+         "CLASSIFIER_SWITCH_MANIFEST_UNTRUSTED")
+    witness = json.loads(manifest.read_text(encoding="utf-8"))
+    need(isinstance(witness, dict)
+         and witness.get("schema") == 1 and witness.get("run_id") == run_id
+         and witness.get("old_classifier_sha256") == old_sha
+         and witness.get("new_classifier_sha256") == new_sha
+         and witness.get("backup_utility_sha256") == backup_sha
+         and type(witness.get("created_utc_epoch")) is int
+         and 0 <= time.time() - witness["created_utc_epoch"] <= 900
+         and witness.get("services") == {
+             name: {"original_id": expected[name][0], "original_image": expected[name][1],
+                    "rollback_name": backup_names[name], "candidate_id": containers[name],
+                    "candidate_image": images[name]} for name in CLASSIFIER_ROLES},
+         "CLASSIFIER_SWITCH_MANIFEST_DRIFT")
+    archive_name, archive_sha = witness.get("pg_archive"), witness.get("pg_archive_sha256")
+    need(isinstance(archive_name, str)
+         and re.fullmatch(r"svc-it-leadgen-\d{8}T\d{6}Z-[a-f0-9]{8}\.dump", archive_name)
+         and isinstance(archive_sha, str) and re.fullmatch(r"[a-f0-9]{64}", archive_sha),
+         "CLASSIFIER_SWITCH_ARCHIVE_WITNESS_INVALID")
+    folder = Path.home() / "serviceit" / "backups"
+    archive = folder / archive_name
+    need(folder.is_dir() and not folder.is_symlink()
+         and folder.stat().st_uid == os.geteuid() and folder.stat().st_mode & 0o077 == 0
+         and archive.is_file() and not archive.is_symlink()
+         and archive.stat().st_uid == os.geteuid() and archive.stat().st_mode & 0o077 == 0
+         and 5 <= archive.stat().st_size <= 1024 * 1024 * 1024,
+         "CLASSIFIER_SWITCH_ARCHIVE_UNTRUSTED")
+    digest = hashlib.sha256()
+    with archive.open("rb") as handle:
+        need(handle.read(5) == b"PGDMP", "CLASSIFIER_SWITCH_ARCHIVE_MAGIC")
+        handle.seek(0)
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    need(digest.hexdigest() == archive_sha, "CLASSIFIER_SWITCH_ARCHIVE_DRIFT")
+    core_id = witness.get("coordinator_id")
+    need(isinstance(core_id, str) and re.fullmatch(r"[a-f0-9]{64}", core_id),
+         "CLASSIFIER_SWITCH_CORE_INVALID")
+
+    def core_ok():
+        doc = inspect(CORE)
+        need(doc.get("Id") == core_id and doc.get("State", {}).get("Running") is True,
+             "CLASSIFIER_SWITCH_CORE_DRIFT")
+
+    def layout():
+        # Require a successful full inventory; failed inspect is not proof of
+        # an absent name. Never act on a container not in the exact witness.
+        output = run(["docker", "ps", "-a", "--no-trunc", "--format",
+                      "{{.ID}} {{.Names}}"]).stdout
+        names = {}
+        for line in output.splitlines():
+            fields = line.split()
+            need(len(fields) == 2 and re.fullmatch(r"[a-f0-9]{64}", fields[0])
+                 and fields[1] not in names, "CLASSIFIER_SWITCH_INVENTORY_INVALID")
+            names[fields[1]] = fields[0]
+        result = {}
+        for name in CLASSIFIER_ROLES:
+            old_id, old_image = expected[name]
+            new_id = containers[name]
+            old, new = inspect(old_id), inspect(new_id)
+            for doc, ident, image in ((old, old_id, old_image),
+                                      (new, new_id, images[name])):
+                state = doc.get("State", {})
+                need(doc.get("Id") == ident and doc.get("Image") == image
+                     and type(state.get("Running")) is bool
+                     and state.get("Restarting") is False
+                     and isinstance(doc.get("Name"), str) and doc["Name"].startswith("/"),
+                     "CLASSIFIER_SWITCH_CONTAINER_DRIFT")
+            old_name, new_name = old["Name"][1:], new["Name"][1:]
+            need(old_name in (name, backup_names[name])
+                 and new_name in (name, candidate_names[name])
+                 and old_name != new_name
+                 and not (old["State"]["Running"] and new["State"]["Running"]),
+                 "CLASSIFIER_SWITCH_LAYOUT_DRIFT")
+            owners = {old_name: old_id, new_name: new_id}
+            for reserved in (name, backup_names[name], candidate_names[name]):
+                need(names.get(reserved) == owners.get(reserved),
+                     "CLASSIFIER_SWITCH_UNKNOWN_CONTAINER")
+            result[name] = (old, new)
+        return result
+
+    def stopped(doc):
+        return doc["State"]["Running"] is False
+
+    def rollback_exact():
+        try:
+            layout()
+            # Quiesce candidates before restoring either original. Keep both
+            # candidates and originals, even after an uncertain rename result.
+            for name in (RECEIVER, WRITER):
+                _, new = layout()[name]
+                if not stopped(new):
+                    run(["docker", "stop", "--time", "20", containers[name]], timeout=40)
+                    need(stopped(layout()[name][1]), "CLASSIFIER_ROLLBACK_STOP_UNVERIFIED")
+            for name in (WRITER, RECEIVER):
+                _, new = layout()[name]
+                if new["Name"] == "/" + name:
+                    run(["docker", "rename", containers[name], candidate_names[name]])
+                    need(layout()[name][1]["Name"] == "/" + candidate_names[name],
+                         "CLASSIFIER_ROLLBACK_CANDIDATE_NAME")
+            for name in (RECEIVER, WRITER):
+                old, _ = layout()[name]
+                if old["Name"] == "/" + backup_names[name]:
+                    run(["docker", "rename", expected[name][0], name])
+                    need(layout()[name][0]["Name"] == "/" + name,
+                         "CLASSIFIER_ROLLBACK_ORIGINAL_NAME")
+                old, _ = layout()[name]
+                if stopped(old):
+                    run(["docker", "start", expected[name][0]], timeout=40)
+                    need(not stopped(layout()[name][0]), "CLASSIFIER_ROLLBACK_START_UNVERIFIED")
+            check_receiver()
+            time.sleep(2)
+            return all(old["Name"] == "/" + name and not stopped(old)
+                       and new["Name"] == "/" + candidate_names[name] and stopped(new)
+                       for name, (old, new) in layout().items())
+        except Exception:
+            return False
+
+    core_ok()
+    verify_classifier_originals(expected, old_sha)
+    for name in CLASSIFIER_ROLES:
+        verify_classifier_container_candidate(name, *expected[name],
+                                              containers[name], images[name])
+        need(classifier_image_hash(images[name]) == new_sha,
+             "CLASSIFIER_SWITCH_CANDIDATE_SOURCE_DRIFT")
+    initial = layout()
+    need(all(old["Name"] == "/" + name and not stopped(old)
+             and new["Name"] == "/" + candidate_names[name] and stopped(new)
+             for name, (old, new) in initial.items()),
+         "CLASSIFIER_SWITCH_INITIAL_LAYOUT")
+    classifier_queue_preflight(*expected[WRITER])
+    core_ok()
+    try:
+        # Fence incoming requests first. A queue sample while receiver is
+        # running cannot establish that the switch window is empty.
+        for name in (RECEIVER, WRITER):
+            old, new = layout()[name]
+            need(old["Name"] == "/" + name and not stopped(old) and stopped(new),
+                 "CLASSIFIER_SWITCH_PRESTOP_DRIFT")
+            run(["docker", "stop", "--time", "20", expected[name][0]], timeout=40)
+            need(stopped(layout()[name][0]), "CLASSIFIER_SWITCH_STOP_UNVERIFIED")
+            if name == RECEIVER:
+                classifier_queue_preflight(*expected[WRITER])
+        need(all(stopped(old) and stopped(new) for old, new in layout().values()),
+             "CLASSIFIER_SWITCH_NOT_QUIESCENT")
+        classifier_queue_preflight(*expected[WRITER], running=False)
+        core_ok()
+        for name in (RECEIVER, WRITER):
+            run(["docker", "rename", expected[name][0], backup_names[name]])
+            need(layout()[name][0]["Name"] == "/" + backup_names[name],
+                 "CLASSIFIER_SWITCH_BACKUP_RENAME_UNVERIFIED")
+            run(["docker", "rename", containers[name], name])
+            need(layout()[name][1]["Name"] == "/" + name,
+                 "CLASSIFIER_SWITCH_CANDIDATE_RENAME_UNVERIFIED")
+        classifier_queue_preflight(*expected[WRITER], running=False)
+        core_ok()
+        for name in (RECEIVER, WRITER):
+            old, new = layout()[name]
+            need(stopped(old) and stopped(new) and new["Name"] == "/" + name,
+                 "CLASSIFIER_SWITCH_PRESTART_DRIFT")
+            run(["docker", "start", containers[name]], timeout=40)
+            need(not stopped(layout()[name][1]), "CLASSIFIER_SWITCH_START_UNVERIFIED")
+            actual = run(["docker", "exec", containers[name], "python", "-B", "-c",
+                          CLASSIFIER_HASH_CODE], timeout=60).stdout.strip()
+            need(actual == new_sha, "CLASSIFIER_SWITCH_RUNNING_SOURCE_DRIFT")
+            if name == RECEIVER:
+                check_receiver()
+        time.sleep(5)
+        core_ok()
+        need(all(old["Name"] == "/" + backup_names[name] and stopped(old)
+                 and new["Name"] == "/" + name and not stopped(new)
+                 for name, (old, new) in layout().items()),
+             "CLASSIFIER_SWITCH_FINAL_LAYOUT")
+        print("B2BLIVE_NEW_CONTAINERS=YES", flush=True)
+        print("B2BLIVE_BACKUP_CONTAINERS_PRESERVED=YES", flush=True)
+        print("B2BLIVE_ROLLBACK=NOT_NEEDED", flush=True)
+        return 0
+    except Exception:
+        good = rollback_exact()
+        print("B2BLIVE_NEW_CONTAINERS=NO", flush=True)
+        print("B2BLIVE_ROLLBACK=" + ("YES" if good else "FAILED"), flush=True)
+        return 2
+
+
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")
     need(re.fullmatch(r"[0-9]{7,16}", ref) is not None, "RUN_ID_INVALID")

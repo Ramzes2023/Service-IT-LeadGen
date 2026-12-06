@@ -125,3 +125,24 @@ def test_discover_ci_returns_only_successful_ids(monkeypatch):
         "id": 12345678 if workflow == pre.CI[0] else 12345679,
         "status": "completed", "conclusion": "success"})
     assert pre.discover_ci(HEAD) == [12345678, 12345679]
+
+
+def test_rehearsal_diagnostic_does_not_expose_exception_payload():
+    assert pre.diagnostic_code(pre.GateError("STALE_AUDIT")) == "STALE_AUDIT"
+    assert pre.diagnostic_code(pre.GateError("untrusted private payload")) == "VALIDATION_FAILED"
+    assert pre.diagnostic_code(ValueError("STALE_AUDIT")) == "VALIDATION_FAILED"
+    assert pre.diagnostic_code(pre.subprocess.CalledProcessError(
+        1, ["private command"], stderr=b"private payload")) == "COMMAND_FAILED"
+    assert pre.diagnostic_code(pre.subprocess.TimeoutExpired(
+        ["private command"], 60)) == "COMMAND_TIMEOUT"
+    assert pre.diagnostic_code(RuntimeError("private payload")) == "UNCLASSIFIED_FAILURE"
+
+
+def test_rehearsal_all_local_gate_codes_are_allowlisted():
+    import ast
+    tree = ast.parse(PATH.read_text(encoding="utf-8"))
+    codes = {node.args[1].value for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+             and node.func.id == "need" and len(node.args) == 2
+             and isinstance(node.args[1], ast.Constant)}
+    assert codes <= pre.SAFE_GATE_CODES

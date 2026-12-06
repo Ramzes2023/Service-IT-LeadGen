@@ -39,9 +39,67 @@ SOURCE = "leadpilot/b2b_email_opportunity_bridge.py"
 BACKUP = "ops/serviceit_vps_pg_backup.py"
 
 
+class GateError(ValueError):
+    pass
+
+
+SAFE_GATE_CODES = frozenset({
+    "AMBIGUOUS_AUDIT_JOB",
+    "ATTESTATION_MISSING",
+    "AUDIT_ACTOR_MISMATCH",
+    "AUDIT_LOG_TIME_MISMATCH",
+    "AUDIT_NOT_FOUND",
+    "AUDIT_STEPS_MISSING",
+    "AUDIT_WRITE_OR_DUPLICATE_GATE",
+    "CANDIDATE_EQUALS_MAIN",
+    "CANDIDATE_MOVED",
+    "CI_ATTEMPT_MOVED",
+    "DISCOVERED_CI_FAILED",
+    "DISCOVERED_CI_TIMEOUT",
+    "DUPLICATE_ATTESTATION",
+    "INCOMPLETE_JOB_LIST",
+    "INPUT_SIZE_INVALID",
+    "INVALID_RUN_ID",
+    "INVALID_SHA",
+    "JOB_NOT_SUCCESSFUL",
+    "PLAN_BINDING_MISMATCH",
+    "POSTGRES_RUN_ID",
+    "REF_MOVED_DURING_CI",
+    "REF_OR_AUDIT_MOVED",
+    "REHEARSAL_SCOPE_INVALID",
+    "REQUIRED_JOB_MISSING",
+    "RUN_DISCOVERY_INVALID",
+    "RUN_NOT_SUCCESSFUL",
+    "RUN_PROVENANCE_MISMATCH",
+    "STALE_AUDIT",
+    "WRONG_WORKFLOW",
+})
+
+
 def need(ok, code):
     if not ok:
-        raise ValueError(code)
+        raise GateError(code)
+
+
+def diagnostic_code(exc):
+    # Only emit fixed local codes; never print exception text, URLs, or payloads.
+    if isinstance(exc, GateError) and len(exc.args) == 1:
+        code = exc.args[0]
+        if isinstance(code, str) and code in SAFE_GATE_CODES:
+            return code
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "COMMAND_TIMEOUT"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "COMMAND_FAILED"
+    if isinstance(exc, json.JSONDecodeError):
+        return "INVALID_JSON"
+    if isinstance(exc, ValueError):
+        return "VALIDATION_FAILED"
+    return "UNCLASSIFIED_FAILURE"
+
+
+def stage(name):
+    print("B2B_CLASSIFIER_REHEARSAL_STAGE=" + name, flush=True)
 
 
 def number(value):
@@ -164,6 +222,7 @@ def discover_ci(head):
 
 
 def main():
+    stage("SCOPE")
     head = sha(os.environ["GITHUB_SHA"])
     run_id = number(os.environ["GITHUB_RUN_ID"])
     event = os.environ.get("GITHUB_EVENT_NAME")
@@ -176,14 +235,17 @@ def main():
     old = ref("main")
     need(old != head, "CANDIDATE_EQUALS_MAIN")
     if event == "push":
+        stage("CI_DISCOVERY")
         ci_ids = discover_ci(head)
         need(ref("main") == old and ref(BRANCH) == head, "REF_MOVED_DURING_CI")
+        stage("AUDIT_DISCOVERY")
         selected = discover_run(AUDIT, old, "main", "issue_comment")
         need(selected is not None, "AUDIT_NOT_FOUND")
         audit_id = number(str(selected["id"]))
     else:
         ci_ids = [number(os.environ[k]) for k in ("TESTS_RUN_ID", "POSTGRES_RUN_ID")]
         audit_id = number(os.environ["AUDIT_RUN_ID"])
+    stage("AUDIT_PROVENANCE")
     audit = run_doc(audit_id)
     attempt = validate_run(audit, audit_id, AUDIT, old, "main", "issue_comment")
     jobs = validate_jobs(jobs_doc(audit_id, attempt), audit_id, attempt, old, 1, {"audit"})
@@ -197,8 +259,11 @@ def main():
     started, completed = epoch(job["started_at"]), epoch(job["completed_at"])
     now = time.time()
     need(0 <= now - started <= 900 and started <= completed <= now, "STALE_AUDIT")
+    stage("AUDIT_LOG_DOWNLOAD")
     log = command(["gh", "api", f"repos/{REPO}/actions/jobs/{job['id']}/logs"]).decode("utf-8")
+    stage("AUDIT_ATTESTATIONS")
     status = extract_status(log, started, completed)
+    stage("CI_PROVENANCE")
     validated_ci = []
     for ci_id, workflow in zip(ci_ids, CI):
         ci_attempt = validate_run(run_doc(ci_id), ci_id, workflow, head, BRANCH, "push")
@@ -207,11 +272,14 @@ def main():
         validated_ci.append((ci_id, ci_attempt, workflow))
     # Bind the original bytes to the immutable audited main revision, not the
     # candidate checkout or a mutable remote branch.
+    stage("SOURCE_BYTES")
     original = api(f"contents/{SOURCE}?ref={old}", raw=True)
     candidate = command(["git", "show", f"{head}:{SOURCE}"], 190000)
     backup = command(["git", "show", f"{head}:{BACKUP}"], 100000)
+    stage("PLAN_BUILD")
     result = plan.build_plan(status, str(run_id), head, int(started),
                              original, candidate, backup)
+    stage("FINAL_REVALIDATION")
     need(ref("main") == old and ref(BRANCH) == head
          and validate_run(run_doc(audit_id), audit_id, AUDIT, old, "main", "issue_comment") == attempt,
          "REF_OR_AUDIT_MOVED")
@@ -228,7 +296,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
         # No raw exception, API responses, logs, or environment contents.
+        print("B2B_CLASSIFIER_REHEARSAL_BLOCKER=" + diagnostic_code(exc), flush=True)
         print("B2B_CLASSIFIER_PLAN_REHEARSAL=NO")
         raise SystemExit(2) from None

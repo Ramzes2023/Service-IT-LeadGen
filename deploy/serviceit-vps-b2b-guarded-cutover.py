@@ -1048,10 +1048,114 @@ def switch_guarded_classifier_release(stage, run_id, expected, images, container
         return 2
 
 
+
+def classifier_release_entrypoint(run_id):
+    """Orchestrate the explicitly selected classifier-only guarded release.
+
+    The calling workflow must independently check exact-head CI, the fresh
+    sanitized production audit, watchdog/other release fencing, and delivery
+    hashes. No existing workflow selects this mode yet. A plan is an input
+    binding, not a substitute for those external checks.
+    """
+    stage = Path.home() / "serviceit" / "staging" / ("b2b-guarded-" + run_id)
+    plan_path = stage / "classifier-release.json"
+    plan_sha = os.environ.get("SERVICEIT_B2B_RELEASE_PLAN_SHA256", "")
+    head_sha = os.environ.get("SERVICEIT_B2B_RELEASE_HEAD_SHA", "")
+    need(re.fullmatch(r"[a-f0-9]{64}", plan_sha) is not None
+         and re.fullmatch(r"[a-f0-9]{40}", head_sha) is not None,
+         "CLASSIFIER_ENTRY_PLAN_BINDING_INVALID")
+    need(stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid()
+         and stage.stat().st_mode & 0o077 == 0,
+         "CLASSIFIER_ENTRY_STAGE_UNTRUSTED")
+
+    def private_bytes(path, maximum, digest):
+        need(path.is_file() and not path.is_symlink()
+             and path.stat().st_uid == os.geteuid()
+             and path.stat().st_mode & 0o077 == 0
+             and 0 < path.stat().st_size <= maximum,
+             "CLASSIFIER_ENTRY_FILE_UNTRUSTED")
+        data = path.read_bytes()
+        need(len(data) <= maximum and hashlib.sha256(data).hexdigest() == digest,
+             "CLASSIFIER_ENTRY_FILE_DRIFT")
+        return data
+
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            need(key not in result, "CLASSIFIER_ENTRY_DUPLICATE_KEY")
+            result[key] = value
+        return result
+
+    plan = json.loads(private_bytes(plan_path, 12000, plan_sha),
+                      object_pairs_hook=unique_keys)
+    need(isinstance(plan, dict)
+         and set(plan) == {"schema", "run_id", "head_sha", "audit_epoch",
+                           "old_sha", "new_sha", "backup_sha", "coordinator",
+                           "services"}
+         and type(plan["schema"]) is int and plan["schema"] == 1
+         and plan["run_id"] == run_id and plan["head_sha"] == head_sha
+         and type(plan["audit_epoch"]) is int
+         and 0 <= time.time() - plan["audit_epoch"] <= 900,
+         "CLASSIFIER_ENTRY_PLAN_INVALID")
+    old_sha, new_sha, backup_sha = (plan[k] for k in ("old_sha", "new_sha", "backup_sha"))
+    need(all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x)
+             for x in (old_sha, new_sha, backup_sha))
+         and old_sha != new_sha,
+         "CLASSIFIER_ENTRY_DIGEST_INVALID")
+
+    def identity(value):
+        need(isinstance(value, dict) and set(value) == {"container", "image"}
+             and isinstance(value["container"], str)
+             and isinstance(value["image"], str)
+             and re.fullmatch(r"[a-f0-9]{64}", value["container"])
+             and re.fullmatch(r"sha256:[a-f0-9]{64}", value["image"]),
+             "CLASSIFIER_ENTRY_IDENTITY_INVALID")
+        return value["container"], value["image"]
+
+    need(isinstance(plan["services"], dict)
+         and set(plan["services"]) == set(CLASSIFIER_ROLES),
+         "CLASSIFIER_ENTRY_SERVICES_INVALID")
+    expected = {name: identity(plan["services"][name]) for name in CLASSIFIER_ROLES}
+    core_id, core_image = identity(plan["coordinator"])
+    need(len({core_id, *(value[0] for value in expected.values())}) == 3,
+         "CLASSIFIER_ENTRY_DUPLICATE_ID")
+
+    def core_ok():
+        core = inspect(CORE)
+        need(core.get("Id") == core_id and core.get("Image") == core_image
+             and core.get("State", {}).get("Running") is True
+             and not core.get("State", {}).get("Restarting"),
+             "CLASSIFIER_ENTRY_COORDINATOR_DRIFT")
+        need(run(["docker", "exec", core_id, "python", "-B", "-c",
+                  CLASSIFIER_HASH_CODE], timeout=60).stdout.strip() == old_sha
+             and classifier_image_id(core_image) == core_image
+             and classifier_image_hash(core_image) == old_sha,
+             "CLASSIFIER_ENTRY_COORDINATOR_SOURCE_DRIFT")
+
+    private_bytes(stage / CLASSIFIER, 190000, new_sha)
+    private_bytes(stage / "serviceit_vps_pg_backup.py", 100000, backup_sha)
+    core_ok()
+    verify_classifier_originals(expected, old_sha)
+    images, containers = prepare_guarded_classifier_release(
+        stage, run_id, expected, old_sha, new_sha)
+    core_ok()
+    snapshot_classifier_release(stage, run_id, expected, images, containers,
+                                old_sha, new_sha, backup_sha)
+    core_ok()
+    return switch_guarded_classifier_release(
+        stage, run_id, expected, images, containers, old_sha, new_sha, backup_sha)
+
+
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")
     need(re.fullmatch(r"[0-9]{7,16}", ref) is not None, "RUN_ID_INVALID")
     need(os.geteuid() != 0, "NONROOT_REQUIRED")
+    mode = os.environ.get("SERVICEIT_B2B_RELEASE_MODE", "")
+    if mode or any(key in os.environ for key in
+                   ("SERVICEIT_B2B_RELEASE_PLAN_SHA256", "SERVICEIT_B2B_RELEASE_HEAD_SHA")):
+        need(mode == "classifier-v1", "CLASSIFIER_ENTRY_MODE_INVALID")
+        return classifier_release_entrypoint(ref)
     source = Path.home() / "serviceit/staging/b2b-direct-image-42791235235/source"
     need((source/"leadpilot/serviceit_b2b_positive_control.py").is_file(),
          "STAGED_RELEASE_MISSING")

@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Read-only rehearsal of the classifier release plan using authenticated Actions evidence.
+
+No SSH, production credentials, Docker, artifact delivery or release authorization.
+The rehearsal run ID deliberately cannot be reused as a production release ID.
+"""
+import datetime as dt
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+from urllib.parse import urlencode
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "classifier_plan", ROOT / "deploy/serviceit-vps-b2b-classifier-plan.py")
+plan = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(plan)
+
+REPO = "Ramzes2023/Service-IT-LeadGen"
+OWNER = "Ramzes2023"
+BRANCH = "backup/b2b-dec02-explicit-it-classifier"
+AUDIT = (428614648, ".github/workflows/serviceit-vps-b2b-exact-receipt-readonly.yml")
+CI = (
+    (402288108, ".github/workflows/tests.yml", 20, {"unit-tests", "apps-script-free-ingest"}),
+    (410416778, ".github/workflows/serviceit-vps-postgres-tests.yml", 3,
+     {"nonroot-image-smoke", "real-postgres-queue-integration"}),
+)
+PROOFS = {
+    "B2B_EXACT_CRM_WRITES": "0",
+    "B2B_EXACT_PG_WRITES": "0",
+    "B2B_EXACT_WRITER_CRM_WRITES": "0",
+    "B2B_EXACT_DUPLICATE_CONTROL": "YES",
+}
+SOURCE = "leadpilot/b2b_email_opportunity_bridge.py"
+BACKUP = "ops/serviceit_vps_pg_backup.py"
+
+
+def need(ok, code):
+    if not ok:
+        raise ValueError(code)
+
+
+def number(value):
+    need(isinstance(value, str) and re.fullmatch(r"[0-9]{7,16}", value), "INVALID_RUN_ID")
+    return int(value)
+
+
+def sha(value):
+    need(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value), "INVALID_SHA")
+    return value
+
+
+def epoch(value):
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def validate_run(doc, run_id, workflow, head, branch, event):
+    need(doc.get("id") == run_id and doc.get("workflow_id") == workflow[0]
+         and doc.get("path") == workflow[1], "WRONG_WORKFLOW")
+    need(doc.get("repository", {}).get("full_name") == REPO
+         and doc.get("head_repository", {}).get("full_name") == REPO
+         and doc.get("head_sha") == head and doc.get("head_branch") == branch
+         and doc.get("event") == event, "RUN_PROVENANCE_MISMATCH")
+    need(doc.get("status") == "completed" and doc.get("conclusion") == "success"
+         and type(doc.get("run_attempt")) is int and doc["run_attempt"] > 0,
+         "RUN_NOT_SUCCESSFUL")
+    if event == "issue_comment":
+        need(doc.get("actor", {}).get("login") == OWNER
+             and doc.get("triggering_actor", {}).get("login") == OWNER, "AUDIT_ACTOR_MISMATCH")
+    return doc["run_attempt"]
+
+
+def validate_jobs(doc, run_id, attempt, head, minimum, names):
+    jobs = doc.get("jobs", [])
+    need(isinstance(jobs, list) and doc.get("total_count") == len(jobs)
+         and minimum <= len(jobs) <= 100, "INCOMPLETE_JOB_LIST")
+    need(len({j.get("id") for j in jobs}) == len(jobs)
+         and names <= {j.get("name") for j in jobs}, "REQUIRED_JOB_MISSING")
+    for j in jobs:
+        need(type(j.get("id")) is int and j["id"] > 0 and j.get("run_id") == run_id
+             and j.get("run_attempt") == attempt and j.get("head_sha") == head
+             and j.get("status") == "completed" and j.get("conclusion") == "success",
+             "JOB_NOT_SUCCESSFUL")
+    return jobs
+
+
+def extract_status(log, started, completed):
+    expected = set(plan.REQUIRED) | set(PROOFS)
+    values = {}
+    for line in log.splitlines():
+        # Actual timestamped stdout only. Shell command echo contains ANSI escapes
+        # and must never be treated as an attestation.
+        match = re.fullmatch(r"(\S+) ([A-Z0-9_]+)=(\S+)", line)
+        if not match or match[2] not in expected:
+            continue
+        stamp, key, value = match.groups()
+        need(started <= epoch(stamp) <= completed, "AUDIT_LOG_TIME_MISMATCH")
+        need(key not in values, "DUPLICATE_ATTESTATION")
+        values[key] = value
+    need(set(values) == expected, "ATTESTATION_MISSING")
+    need(all(values[k] == v for k, v in PROOFS.items()), "AUDIT_WRITE_OR_DUPLICATE_GATE")
+    status = "\n".join(f"{k}={values[k]}" for k in plan.REQUIRED)
+    plan.parse_status(status)
+    return status
+
+
+def command(args, limit=2_000_000):
+    result = subprocess.run(args, cwd=ROOT, capture_output=True, check=True, timeout=60)
+    need(0 < len(result.stdout) <= limit, "INPUT_SIZE_INVALID")
+    return result.stdout
+
+
+def api(path, raw=False):
+    args = ["gh", "api", f"repos/{REPO}/{path}"]
+    if raw:
+        args += ["-H", "Accept: application/vnd.github.raw+json"]
+    data = command(args)
+    return data if raw else json.loads(data)
+
+
+def ref(branch):
+    return sha(api("git/ref/heads/" + branch)["object"]["sha"])
+
+
+def run_doc(run_id):
+    return api(f"actions/runs/{run_id}")
+
+
+def jobs_doc(run_id, attempt):
+    return api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+
+
+def discover_run(workflow, head, branch, event):
+    """Select the most recently updated matching run; never fall back past a failure."""
+    query = urlencode({"head_sha": head, "branch": branch, "event": event, "per_page": 20})
+    doc = api(f"actions/workflows/{workflow[0]}/runs?{query}")
+    runs = doc.get("workflow_runs")
+    need(isinstance(runs, list), "RUN_DISCOVERY_INVALID")
+    matches = [r for r in runs if r.get("head_sha") == head
+               and r.get("head_branch") == branch and r.get("event") == event
+               and r.get("workflow_id") == workflow[0]]
+    if not matches:
+        return None
+    return max(matches, key=lambda r: (epoch(r["updated_at"]), number(str(r["id"]))))
+
+
+def discover_ci(head):
+    # This is a separate read-only workflow, not a job inside either CI run.
+    # A failed run cannot be silently replaced with an older successful one.
+    deadline = time.monotonic() + 480
+    while True:
+        docs = [discover_run(w, head, BRANCH, "push") for w in CI]
+        for doc in docs:
+            if doc and doc.get("status") == "completed":
+                need(doc.get("conclusion") == "success", "DISCOVERED_CI_FAILED")
+        if all(doc and doc.get("status") == "completed" for doc in docs):
+            return [number(str(doc["id"])) for doc in docs]
+        need(time.monotonic() < deadline, "DISCOVERED_CI_TIMEOUT")
+        time.sleep(10)
+
+
+def main():
+    head = sha(os.environ["GITHUB_SHA"])
+    run_id = number(os.environ["GITHUB_RUN_ID"])
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    need(os.environ.get("GITHUB_REPOSITORY") == REPO
+         and os.environ.get("GITHUB_REF") == "refs/heads/" + BRANCH
+         and event in ("workflow_dispatch", "push")
+         and os.environ.get("GITHUB_ACTOR") == OWNER, "REHEARSAL_SCOPE_INVALID")
+    need(command(["git", "rev-parse", "HEAD"]).decode().strip() == head
+         and ref(BRANCH) == head, "CANDIDATE_MOVED")
+    old = ref("main")
+    need(old != head, "CANDIDATE_EQUALS_MAIN")
+    if event == "push":
+        ci_ids = discover_ci(head)
+        need(ref("main") == old and ref(BRANCH) == head, "REF_MOVED_DURING_CI")
+        selected = discover_run(AUDIT, old, "main", "issue_comment")
+        need(selected is not None, "AUDIT_NOT_FOUND")
+        audit_id = number(str(selected["id"]))
+    else:
+        ci_ids = [number(os.environ[k]) for k in ("TESTS_RUN_ID", "POSTGRES_RUN_ID")]
+        audit_id = number(os.environ["AUDIT_RUN_ID"])
+    audit = run_doc(audit_id)
+    attempt = validate_run(audit, audit_id, AUDIT, old, "main", "issue_comment")
+    jobs = validate_jobs(jobs_doc(audit_id, attempt), audit_id, attempt, old, 1, {"audit"})
+    need(len(jobs) == 1, "AMBIGUOUS_AUDIT_JOB")
+    job = jobs[0]
+    steps = {s.get("name") for s in job.get("steps", [])
+             if s.get("status") == "completed" and s.get("conclusion") == "success"}
+    need({"Read exact V11 blockers and recent CRM without writes",
+          "Read exact installed B2B classifier fingerprints (no writes)"} <= steps,
+         "AUDIT_STEPS_MISSING")
+    started, completed = epoch(job["started_at"]), epoch(job["completed_at"])
+    now = time.time()
+    need(0 <= now - started <= 900 and started <= completed <= now, "STALE_AUDIT")
+    log = command(["gh", "api", f"repos/{REPO}/actions/jobs/{job['id']}/logs"]).decode("utf-8")
+    status = extract_status(log, started, completed)
+    validated_ci = []
+    for ci_id, workflow in zip(ci_ids, CI):
+        ci_attempt = validate_run(run_doc(ci_id), ci_id, workflow, head, BRANCH, "push")
+        validate_jobs(jobs_doc(ci_id, ci_attempt), ci_id, ci_attempt, head,
+                      workflow[2], workflow[3])
+        validated_ci.append((ci_id, ci_attempt, workflow))
+    # Bind the original bytes to the immutable audited main revision, not the
+    # candidate checkout or a mutable remote branch.
+    original = api(f"contents/{SOURCE}?ref={old}", raw=True)
+    candidate = command(["git", "show", f"{head}:{SOURCE}"], 190000)
+    backup = command(["git", "show", f"{head}:{BACKUP}"], 100000)
+    result = plan.build_plan(status, str(run_id), head, int(started),
+                             original, candidate, backup)
+    need(ref("main") == old and ref(BRANCH) == head
+         and validate_run(run_doc(audit_id), audit_id, AUDIT, old, "main", "issue_comment") == attempt,
+         "REF_OR_AUDIT_MOVED")
+    for ci_id, ci_attempt, workflow in validated_ci:
+        need(validate_run(run_doc(ci_id), ci_id, workflow, head, BRANCH, "push") == ci_attempt,
+             "CI_ATTEMPT_MOVED")
+    need(0 <= time.time() - started <= 900, "STALE_AUDIT")
+    # Do not publish a release plan or any container IDs from this rehearsal.
+    need(result["head_sha"] == head, "PLAN_BINDING_MISMATCH")
+    print("B2B_CLASSIFIER_PLAN_REHEARSAL=YES")
+    print("B2B_CLASSIFIER_PRODUCTION_RELEASE_AUTHORIZED=NO")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # No raw exception, API responses, logs, or environment contents.
+        print("B2B_CLASSIFIER_PLAN_REHEARSAL=NO")
+        raise SystemExit(2) from None

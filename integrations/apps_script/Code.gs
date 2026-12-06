@@ -356,7 +356,9 @@ function classifyServices_(title) {
     "IT_SUPPORT": new RegExp(
       "(?<!" + WORD + ")(?:ит|it)[\\s-]*(?:аутсорс" + suffix + "|поддержк" + suffix + "|обслуживан" + suffix + "|инфраструктур" + suffix + ")" +
       "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:поддержк" + suffix + "|обслуживан" + suffix + ").{0,80}(?:сервер" + suffix + "|сетев" + suffix + "|компьютер" + suffix + "|информационн" + suffix + "\\s+систем" + suffix + "|(?:ит|it)[\\s-]*инфраструктур" + suffix + ")" +
-      "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:обслуживан" + suffix + "|поддержк" + suffix + ")\\s+(?:баз" + suffix + "\\s+данн" + suffix + "|субд)",
+      "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:обслуживан" + suffix + "|поддержк" + suffix + ")\\s+(?:баз" + suffix + "\\s+данн" + suffix + "|субд)" +
+      "|(?<!" + WORD + ")(?:сервисн" + suffix + "\\s*(?:\\(\\s*покопийн" + suffix + "\\s*\\)\\s*)?|покопийн" + suffix + "\\s+)обслуживан" + suffix + "\\s+печатающ" + suffix + "\\s+оборудован" + suffix +
+      "|(?<!" + WORD + ")разв[её]ртывани" + suffix + "\\s+и\\s+поддержк" + suffix + "\\s+программ" + suffix + "\\s+обеспечен" + suffix + "\\s+cdp[\\s-]*платформ" + suffix,
       "iu"
     ),
     "CRM": new RegExp("битрикс[\\s-]*24|(?<!" + WORD + ")(?:crm|срм)(?!" + WORD + ")|amocrm", "iu"),
@@ -372,7 +374,12 @@ function classifyServices_(title) {
       "сервер" + suffix + "|сетев" + suffix + "\\s+оборудован" + suffix +
       "|коммутатор" + suffix + "|маршрутизатор" + suffix + "|ноутбук" + suffix +
       "|компьютер" + suffix + "|рабоч" + suffix + "\\s+станци" + suffix +
-      "|монитор(?:ы|ов|ам|ами|е|а)?",
+      "|(?<!" + WORD + ")монитор(?:ы|ов|ам|ами|е|а)?(?!" + WORD + ")" +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+(?:ит|it)[\\s-]*оборудован" + suffix +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+систем" + suffix + "\\s+ленточн" + suffix + "\\s+хранени" + suffix + "\\s+данн" + suffix +
+      "|(?<!" + WORD + ")macbook\\s+(?:air|pro)(?!" + WORD + ")" +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+планшет" + suffix +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+пк\\s*[+]\\s*рабоч" + suffix + "\\s+мест" + suffix,
       "iu"
     ),
     "CLOUD": new RegExp(
@@ -389,13 +396,19 @@ function classifyServices_(title) {
       "|лицензи" + suffix + "\\s+(?:на\\s+)?(?:программн" + suffix +
       "\\s+обеспечен" + suffix + "|по)" +
       "|(?:продлени" + suffix + "|поставк" + suffix +
-      ")\\s+(?:лицензи" + suffix + "\\s+)?(?:microsoft\\s*)?(?:teams|m365|office\\s*365)", "iu"
+      ")\\s+(?:лицензи" + suffix + "\\s+)?(?:microsoft\\s*)?(?:teams|m365|office\\s*365)" +
+      "|(?<!" + WORD + ")(?:предоставлени|продлени|приобретени|закупк)" + suffix + "\\s+подписк" + suffix + "\\s+на\\s+(?:сервис\\s+)?chatgpt(?!" + WORD + ")", "iu"
     )
   };
   const result = [];
   Object.keys(patterns).forEach(function (key) {
     if (patterns[key].test(title)) result.push(key);
   });
+  // Narrow B2B product/service titles; category fit is not geography approval.
+  const consultantPlus = /(?:поставк|сопровождени|адаптаци|продлени|предоставлени)[\p{L}]*.{0,180}консультант\s*плюс(?![\p{L}\p{N}_])|консультант\s*плюс(?![\p{L}\p{N}_]).{0,100}(?:сопровождени|адаптаци|поставк|продлени|лицензи)[\p{L}]*/iu;
+  const vipnetAppliance = /^\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*$/iu;
+  if (consultantPlus.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
+  if (vipnetAppliance.test(title) && result.indexOf("SERVERS") < 0) result.push("SERVERS");
   const context = new RegExp(
     "(?<!" + WORD + ")1[сc](?!" + WORD + ")|1[сc]:|битрикс[\\s-]*24|" +
     "(?<!" + WORD + ")(?:crm|срм|api|erp|wms|эдо|ккт|ит|it|субд)(?!" + WORD + ")|" +
@@ -718,16 +731,17 @@ function pollAndDispatchB2B() {
  * Never prints subject, MIME, message ID, secret, or customer data.
  */
 /**
- * Owner-only read-only trace of FOUR independently observed vendor tender IDs.
- * This reveals only fixed state names and counts, never Gmail message IDs,
- * subject text, HMAC secret, dispatch UUID, source payload or contacts.
+ * Owner-only read-only trace of seven independently observed vendor tender IDs.
+ * This reveals only fixed state names and counts, including spam/trash visibility,
+ * never Gmail message IDs, subject text, HMAC secret, dispatch UUID, source payload or contacts.
  * Source markers cannot be reset by this function.
  */
 function serviceITB2BExactDeliveryAuditReadOnly() {
   privateConfig_();
   assertMailbox_();
   const props = scriptProperties_();
-  const tenderIds = ["4677923", "4677837", "4674919", "4679263"];
+  const tenderIds = ["4677923", "4677837", "4674919", "4679263",
+    "4710563", "4710482", "4710451"];
   const safeStates = ["DONE","NO_MATCH","BASELINE","REVIEW_REQUIRED",
     "PARTIAL_REVIEW","PENDING","UNPROCESSED"];
   const safeSource = /^(DISPATCHED|DISPATCH_UNCERTAIN|RESERVED|RETIRED_DO_NOT_RECREATE|EXISTS_DO_NOT_RECREATE)(?::|$)/;
@@ -738,24 +752,41 @@ function serviceITB2BExactDeliveryAuditReadOnly() {
       tender_id: tid,
       source_status: statusMatch ? statusMatch[1] : receipt ? "OTHER_REVIEW" : "NO_SOURCE_RECEIPT",
       vendor_emails: 0,
-      email_states: {}
+      email_states: {},
+      mailbox_locations: {VISIBLE: 0, SPAM: 0, TRASH: 0, UNKNOWN: 0}
     };
-    // Search only exact tender number and authenticated vendor address;
-    // no email is opened, modified or transmitted to our VPS.
+    // Visibility diagnostic only: a From search is not authentication.
+    // Unlike the production poll, include Spam/Trash and use a longer window
+    // to trace historical missing tenders. Read only message IDs and labels;
+    // never parse, dispatch, alter Gmail labels or update source properties.
     const response = Gmail.Users.Messages.list("me", {
-      q: "from:marketplace@b2b-center.ru newer_than:14d \"" + tid + "\"",
+      q: "from:marketplace@b2b-center.ru newer_than:60d \"" + tid + "\"",
       maxResults: 10,
-      includeSpamTrash: false
+      includeSpamTrash: true
     });
     const matches = response && Array.isArray(response.messages) ? response.messages : [];
     if (response && response.nextPageToken) {
       row.email_search = "MORE_THAN_10_REVIEW";
     }
+    const seen = new Set();
     matches.forEach(function (item) {
       if (!item || typeof item.id !== "string" ||
           !/^[a-f0-9]{16,24}$/i.test(item.id)) {
         throw new Error("SERVICEIT_GMAIL_MESSAGE_ID_INVALID");
       }
+      if (seen.has(item.id)) return;
+      seen.add(item.id);
+      const metadata = Gmail.Users.Messages.get("me", item.id, {
+        format: "minimal", fields: "id,labelIds"
+      });
+      if (!metadata || metadata.id !== item.id) {
+        throw new Error("SERVICEIT_GMAIL_READBACK_ID_MISMATCH");
+      }
+      const labels = metadata.labelIds;
+      const location = !Array.isArray(labels) ? "UNKNOWN" :
+        labels.indexOf("TRASH") >= 0 ? "TRASH" :
+        labels.indexOf("SPAM") >= 0 ? "SPAM" : "VISIBLE";
+      row.mailbox_locations[location]++;
       row.vendor_emails++;
       const state = props.getProperty("SERVICEIT_EMAIL_" + item.id) || "UNPROCESSED";
       const safe = safeStates.indexOf(state) >= 0 ? state : "OTHER_REVIEW";

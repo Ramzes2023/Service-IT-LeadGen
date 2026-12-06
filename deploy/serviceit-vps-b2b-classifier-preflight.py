@@ -12,7 +12,9 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -48,6 +50,10 @@ SAFE_GATE_CODES = frozenset({
     "ATTESTATION_MISSING",
     "AUDIT_ACTOR_MISMATCH",
     "AUDIT_LOG_TIME_MISMATCH",
+    "AUDIT_LOG_REDIRECT_INVALID",
+    "AUDIT_LOG_TOKEN_MISSING",
+    "AUDIT_LOG_NETWORK_FAILED",
+    "AUDIT_LOG_UNEXPECTED_STATUS",
     "AUDIT_NOT_FOUND",
     "AUDIT_STEPS_MISSING",
     "AUDIT_WRITE_OR_DUPLICATE_GATE",
@@ -76,6 +82,16 @@ SAFE_GATE_CODES = frozenset({
 })
 
 
+# Only fixed status values may appear in diagnostics. Never emit signed URLs,
+# request headers, response bodies, or exception messages.
+LOG_HTTP_CODES = frozenset(
+    f"AUDIT_LOG_{stage}_HTTP_{status}"
+    for stage in ("API", "STORAGE")
+    for status in (400, 401, 403, 404, 410, 429, 500, 502, 503, 504)
+)
+LOG_LIMIT = 2_000_000
+
+
 def need(ok, code):
     if not ok:
         raise GateError(code)
@@ -85,7 +101,7 @@ def diagnostic_code(exc):
     # Only emit fixed local codes; never print exception text, URLs, or payloads.
     if isinstance(exc, GateError) and len(exc.args) == 1:
         code = exc.args[0]
-        if isinstance(code, str) and code in SAFE_GATE_CODES:
+        if isinstance(code, str) and code in (SAFE_GATE_CODES | LOG_HTTP_CODES):
             return code
     if isinstance(exc, subprocess.TimeoutExpired):
         return "COMMAND_TIMEOUT"
@@ -180,6 +196,79 @@ def api(path, raw=False):
     return data if raw else json.loads(data)
 
 
+class NoLogRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def log_get(opener, request, stage):
+    # Only read-only GETs, at most two attempts for transient failures.
+    for attempt in range(2):
+        try:
+            response = opener.open(request, timeout=30)
+        except HTTPError as exc:
+            response = exc
+        except (URLError, TimeoutError, OSError):
+            if attempt == 0:
+                time.sleep(2)
+                continue
+            raise GateError("AUDIT_LOG_NETWORK_FAILED") from None
+        status = response.getcode()
+        if status in (429, 500, 502, 503, 504) and attempt == 0:
+            response.close()
+            time.sleep(2)
+            continue
+        if status == 200 or (stage == "API" and status == 302):
+            return response
+        response.close()
+        code = f"AUDIT_LOG_{stage}_HTTP_{status}"
+        raise GateError(code if code in LOG_HTTP_CODES else "AUDIT_LOG_UNEXPECTED_STATUS")
+    raise GateError("AUDIT_LOG_NETWORK_FAILED")
+
+
+def read_log_response(response):
+    with response:
+        data = response.read(LOG_LIMIT + 1)
+    need(0 < len(data) <= LOG_LIMIT, "INPUT_SIZE_INVALID")
+    return data.decode("utf-8")
+
+
+def download_audit_log(job_id):
+    # The GitHub REST job-log endpoint may return a short-lived signed URL.
+    # Do not let HTTP clients carry the repository token across that redirect.
+    job_id = number(str(job_id))
+    token = os.environ.get("GH_TOKEN")
+    need(bool(token), "AUDIT_LOG_TOKEN_MISSING")
+    opener = build_opener(NoLogRedirect())
+    endpoint = f"https://api.github.com/repos/{REPO}/actions/jobs/{job_id}/logs"
+    response = log_get(opener, Request(endpoint, headers={
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "serviceit-b2b-readonly-rehearsal",
+    }), "API")
+    if response.getcode() == 200:
+        return read_log_response(response)
+    with response:
+        location = response.headers.get("Location", "")
+    try:
+        dest = urlsplit(location)
+        host = dest.hostname or ""
+        allowed = (dest.scheme == "https" and dest.username is None
+                   and dest.password is None and dest.port in (None, 443)
+                   and (host.endswith(".blob.core.windows.net")
+                        or host.endswith(".actions.githubusercontent.com")
+                        or host == "actions.githubusercontent.com"))
+    except ValueError:
+        allowed = False
+    need(allowed, "AUDIT_LOG_REDIRECT_INVALID")
+    # New request, no Authorization, no cookies, no further redirects.
+    signed = log_get(opener, Request(location, headers={
+        "User-Agent": "serviceit-b2b-readonly-rehearsal",
+    }), "STORAGE")
+    return read_log_response(signed)
+
+
 def ref(branch):
     return sha(api("git/ref/heads/" + branch)["object"]["sha"])
 
@@ -260,7 +349,7 @@ def main():
     now = time.time()
     need(0 <= now - started <= 900 and started <= completed <= now, "STALE_AUDIT")
     stage("AUDIT_LOG_DOWNLOAD")
-    log = command(["gh", "api", f"repos/{REPO}/actions/jobs/{job['id']}/logs"]).decode("utf-8")
+    log = download_audit_log(job["id"])
     stage("AUDIT_ATTESTATIONS")
     status = extract_status(log, started, completed)
     stage("CI_PROVENANCE")

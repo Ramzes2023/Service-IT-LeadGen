@@ -146,3 +146,77 @@ def test_rehearsal_all_local_gate_codes_are_allowlisted():
              and node.func.id == "need" and len(node.args) == 2
              and isinstance(node.args[1], ast.Constant)}
     assert codes <= pre.SAFE_GATE_CODES
+
+
+
+class FakeLogResponse:
+    def __init__(self, status, data=b"", location=None):
+        self.status = status
+        self.data = data
+        self.headers = {"Location": location} if location else {}
+        self.closed = False
+
+    def getcode(self):
+        return self.status
+
+    def read(self, size):
+        return self.data[:size]
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def mock_log_opener(monkeypatch, responses):
+    calls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request)
+            return responses.pop(0)
+
+    monkeypatch.setattr(pre, "build_opener", lambda *args: Opener())
+    monkeypatch.setenv("GH_TOKEN", "fake-unit-test-token")
+    monkeypatch.setattr(pre.time, "sleep", lambda _: None)
+    return calls
+
+
+def test_audit_log_signed_download_is_unauthenticated(monkeypatch):
+    first = FakeLogResponse(302, location="https://test.blob.core.windows.net/log?sig=example")
+    second = FakeLogResponse(200, b"actual log")
+    calls = mock_log_opener(monkeypatch, [first, second])
+    assert pre.download_audit_log(12345678) == "actual log"
+    assert calls[0].get_header("Authorization") == "Bearer fake-unit-test-token"
+    assert calls[1].get_header("Authorization") is None
+    assert first.closed and second.closed
+
+
+def test_audit_log_rejects_untrusted_redirect(monkeypatch):
+    calls = mock_log_opener(monkeypatch, [
+        FakeLogResponse(302, location="https://test.blob.core.windows.net.evil.example/log")])
+    with pytest.raises(ValueError, match="AUDIT_LOG_REDIRECT_INVALID"):
+        pre.download_audit_log(12345678)
+    assert len(calls) == 1
+
+
+def test_audit_log_transient_get_retry_and_safe_http_error(monkeypatch):
+    calls = mock_log_opener(monkeypatch, [
+        FakeLogResponse(503), FakeLogResponse(403, b"private diagnostic")])
+    with pytest.raises(ValueError) as err:
+        pre.download_audit_log(12345678)
+    assert pre.diagnostic_code(err.value) == "AUDIT_LOG_API_HTTP_403"
+    assert len(calls) == 2
+
+
+def test_audit_log_signed_storage_error_is_distinct(monkeypatch):
+    mock_log_opener(monkeypatch, [
+        FakeLogResponse(302, location="https://test.blob.core.windows.net/log?sig=example"),
+        FakeLogResponse(403, b"private diagnostic")])
+    with pytest.raises(ValueError) as err:
+        pre.download_audit_log(12345678)
+    assert pre.diagnostic_code(err.value) == "AUDIT_LOG_STORAGE_HTTP_403"

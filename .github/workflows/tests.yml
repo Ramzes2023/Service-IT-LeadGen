@@ -1,7 +1,7 @@
 name: Service IT LeadGen tests
 on:
   push:
-    branches: [main]
+    branches: [main, 'backup/b2b-dec02-explicit-it-classifier']
   pull_request:
     branches: [main]
 permissions:

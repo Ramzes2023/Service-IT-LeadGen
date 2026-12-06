@@ -21,8 +21,15 @@ on:
       - '.github/workflows/serviceit-vps-browser-image-stage-no-run.yml'
       - '.github/workflows/serviceit-vps-postgres-tests.yml'
   push:
-    branches: [main]
+    branches: [main, 'backup/b2b-dec02-explicit-it-classifier']
     paths:
+      - 'deploy/serviceit-vps-b2b-guarded-cutover.py'
+      - 'deploy/serviceit-vps-b2b-classifier-plan.py'
+      - 'leadpilot/b2b_email_opportunity_bridge.py'
+      - 'tests/test_serviceit_b2b_classifier_*.py'
+      - 'tests/test_serviceit_b2b_guarded_*.py'
+      - 'integrations/apps_script/Code.gs'
+      - '.github/workflows/serviceit-vps-b2b-guarded-cutover.yml'
       - 'leadpilot/serviceit_vps_*.py'
       - 'leadpilot/serviceit_bidzaar_*.py'
       - 'tests/test_serviceit_vps_*.py'

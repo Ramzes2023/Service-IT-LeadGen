@@ -735,6 +735,103 @@ def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha
     return images, containers
 
 
+
+def snapshot_classifier_release(stage, run_id, expected, images, containers,
+                                old_sha, new_sha, backup_sha):
+    """Create a fresh local PG archive and durable, secret-free rollback witness.
+
+    Only the independently reviewed, staged backup utility may run. No restore,
+    trimming, stopping, starting, renaming or deleting containers occurs here.
+    The returned manifest is a pre-cutover witness, not authorization to deploy.
+    """
+    import types
+    stage = Path(stage)
+    need(re.fullmatch(r"[0-9]{7,16}", run_id) is not None
+         and all(re.fullmatch(r"[a-f0-9]{64}", x) for x in
+                 (old_sha, new_sha, backup_sha))
+         and old_sha != new_sha
+         and set(expected) == set(images) == set(containers) == set(CLASSIFIER_ROLES)
+         and stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid()
+         and stage.stat().st_mode & 0o077 == 0,
+         "CLASSIFIER_SNAPSHOT_INPUT_INVALID")
+    manifest = stage / ("rollback-" + run_id + ".json")
+    need(not manifest.exists() and not manifest.is_symlink(),
+         "CLASSIFIER_SNAPSHOT_ALREADY_EXISTS")
+    utility = stage / "serviceit_vps_pg_backup.py"
+    need(utility.is_file() and not utility.is_symlink()
+         and utility.stat().st_uid == os.geteuid()
+         and utility.stat().st_mode & 0o077 == 0
+         and 0 < utility.stat().st_size <= 100000,
+         "CLASSIFIER_BACKUP_UTILITY_UNTRUSTED")
+    data = utility.read_bytes()
+    need(hashlib.sha256(data).hexdigest() == backup_sha,
+         "CLASSIFIER_BACKUP_UTILITY_DRIFT")
+    core = inspect(CORE)
+    core_id = core.get("Id")
+    need(isinstance(core_id, str) and re.fullmatch(r"[a-f0-9]{64}", core_id)
+         and core.get("State", {}).get("Running") is True,
+         "CLASSIFIER_SNAPSHOT_CORE_UNHEALTHY")
+
+    def attest():
+        verify_classifier_originals(expected, old_sha)
+        for name in CLASSIFIER_ROLES:
+            verify_classifier_container_candidate(
+                name, *expected[name], containers[name], images[name])
+            need(classifier_image_hash(images[name]) == new_sha,
+                 "CLASSIFIER_SNAPSHOT_CANDIDATE_DRIFT")
+        classifier_queue_preflight(*expected[WRITER])
+        current = inspect(CORE)
+        need(current.get("Id") == core_id
+             and current.get("State", {}).get("Running") is True,
+             "CLASSIFIER_SNAPSHOT_CORE_DRIFT")
+
+    attest()
+    # Execute the verified bytes, not a second read of a mutable path.
+    module = types.ModuleType("guarded_pg_backup")
+    module.__file__ = str(utility)
+    exec(compile(data, str(utility), "exec"), module.__dict__)
+    with module.exclusive_backup_lock():
+        archive = module.create_backup()
+        need(isinstance(archive, Path) and archive.parent == module.BACKUPS
+             and module.BACKUP_FILE_RE.fullmatch(archive.name) is not None,
+             "CLASSIFIER_SNAPSHOT_ARCHIVE_PATH_INVALID")
+        module.validate_dump(archive)
+        digest = hashlib.sha256()
+        with archive.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        attest()
+        witness = {
+            "schema": 1, "run_id": run_id,
+            "created_utc_epoch": int(time.time()),
+            "old_classifier_sha256": old_sha, "new_classifier_sha256": new_sha,
+            "backup_utility_sha256": backup_sha, "coordinator_id": core_id,
+            "pg_archive": archive.name, "pg_archive_sha256": digest.hexdigest(),
+            "services": {
+                name: {"original_id": expected[name][0],
+                       "original_image": expected[name][1],
+                       "rollback_name": name.removesuffix("-1") + "-rollback-" + run_id,
+                       "candidate_id": containers[name],
+                       "candidate_image": images[name]}
+                for name in CLASSIFIER_ROLES
+            },
+        }
+        descriptor = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(witness, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        directory = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    return manifest
+
+
 def main():
     ref = os.environ.get("SERVICEIT_B2B_DEPLOY_RUN_ID", "")
     need(re.fullmatch(r"[0-9]{7,16}", ref) is not None, "RUN_ID_INVALID")

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-PATH = Path(__file__).resolve().parents[1] / "deploy" / "serviceit-b2b-classifier-plan.py"
+PATH = Path(__file__).resolve().parents[1] / "deploy" / "serviceit-vps-b2b-classifier-plan.py"
 SPEC = importlib.util.spec_from_file_location("classifier_plan", PATH)
 plan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(plan)

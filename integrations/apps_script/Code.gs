@@ -95,15 +95,24 @@ function assertMailbox_() {
   return profile.emailAddress;
 }
 
+// Explicit opt-in only after the installed project and live auth evidence are verified.
+// Never relabel Gmail or release existing source reservations.
+function authenticatedSpamEnabled_() {
+  return scriptProperties_().getProperty("SERVICEIT_B2B_AUTHENTICATED_SPAM_ENABLED") === "YES";
+}
+
 function listVendorMessageIds_() {
+  const includeSpam = authenticatedSpamEnabled_();
   const ids = [];
   const seen = {};
   let pageToken = null;
   for (let page = 0; page < SERVICEIT_CONFIG.maxPages; page++) {
     const options = {
-      q: SERVICEIT_CONFIG.gmailQuery,
+      q: includeSpam ?
+        "from:marketplace@b2b-center.ru newer_than:30d -in:trash" :
+        SERVICEIT_CONFIG.gmailQuery,
       maxResults: SERVICEIT_CONFIG.pageSize,
-      includeSpamTrash: false
+      includeSpamTrash: includeSpam
     };
     if (pageToken) options.pageToken = pageToken;
     const response = Gmail.Users.Messages.list("me", options);
@@ -307,7 +316,13 @@ function messageHeaders_(message) {
     message.payload.headers : [];
   list.forEach(function (h) {
     if (h && typeof h.name === "string" && typeof h.value === "string") {
-      headers[h.name.toLowerCase()] = h.value;
+      const name = h.name.toLowerCase();
+      // Never let a second sender/authentication header overwrite Gmail's result.
+      if ((name === "from" || name === "authentication-results") &&
+          Object.prototype.hasOwnProperty.call(headers, name)) {
+        throw new Error("SERVICEIT_GMAIL_AMBIGUOUS_AUTH_HEADERS");
+      }
+      headers[name] = h.value;
     }
   });
   return headers;
@@ -430,19 +445,31 @@ function classifyServices_(title) {
 }
 
 function parseEmailMessage_(message, messageId) {
+  const labels = message && message.labelIds;
+  const includeSpam = authenticatedSpamEnabled_();
+  if ((Array.isArray(labels) && labels.indexOf("TRASH") >= 0) ||
+      (!Array.isArray(labels) && includeSpam) ||
+      (Array.isArray(labels) && labels.indexOf("SPAM") >= 0 && !includeSpam)) {
+    throw new Error("SERVICEIT_GMAIL_MAILBOX_LOCATION_BLOCKED");
+  }
   const headers = messageHeaders_(message);
-  const from = String(headers.from || "");
-  const senderMatch = from.match(/<?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>?/i);
-  if (!senderMatch || senderMatch[1].toLowerCase() !== "marketplace@b2b-center.ru") {
+  const from = String(headers.from || "").trim();
+  if (!/^(?:marketplace@b2b-center\.ru|[^<>]*<marketplace@b2b-center\.ru>)$/i.test(from)) {
     throw new Error("SERVICEIT_SENDER_NOT_VENDOR");
   }
   // These are Gmail MX authentication headers, not vendor-supplied claims.
   const auth = String(headers["authentication-results"] || "");
-  if (!/mx\.google\.com\s*;/i.test(auth) ||
-      !/\bdkim=pass\b/i.test(auth) ||
-      !/\bheader\.i=@b2b-center\.ru\b/i.test(auth) ||
-      !/\bdmarc=pass\b/i.test(auth) ||
-      !/\bheader\.from=b2b-center\.ru\b/i.test(auth)) {
+  const clauses = auth.split(";").map(function (part) { return part.trim(); });
+  const google = clauses.shift();
+  const alignedDkim = clauses.some(function (part) {
+    return /^dkim=pass(?:\s|$)/i.test(part) &&
+      /(?:^|\s)header\.i=@b2b-center\.ru(?:\s|$)/i.test(part);
+  });
+  const alignedDmarc = clauses.some(function (part) {
+    return /^dmarc=pass(?:\s|$)/i.test(part) &&
+      /(?:^|\s)header\.from=b2b-center\.ru(?:\s|$)/i.test(part);
+  });
+  if (!/^mx\.google\.com$/i.test(google) || !alignedDkim || !alignedDmarc) {
     throw new Error("SERVICEIT_GMAIL_DKIM_DMARC_NOT_VERIFIED");
   }
   const internalDate = Number(message.internalDate || 0);

@@ -75,9 +75,14 @@ function environment(options={}) {
                 Buffer.from(m.payload?.body?.data||'', 'base64url').toString('utf8')
                   .includes(tid)).map(m=>({id:m.id}))};
             }
-            assert.match(args.q,/from:\(b2b-center\.ru\)/);
+            const includeSpam=properties.SERVICEIT_B2B_AUTHENTICATED_SPAM_ENABLED==='YES';
+            if (includeSpam) {
+              assert.strictEqual(args.q,'from:marketplace@b2b-center.ru newer_than:30d -in:trash');
+            } else {
+              assert.match(args.q,/from:\(b2b-center\.ru\)/);
+            }
             assert.strictEqual(args.maxResults,100);
-            assert.strictEqual(args.includeSpamTrash,false);
+            assert.strictEqual(args.includeSpamTrash,includeSpam);
             calls.list++;
             return {messages:(mailboxMessages || [currentMessage]).map(m=>({id:m.id}))};
           },
@@ -382,6 +387,51 @@ test('spoofed Gmail authentication result cannot dispatch',()=>{
   assert.strictEqual(result.dispatched,0);
   assert.strictEqual(result.review_required,1);
   assert.strictEqual(e.calls.dispatch.length,0);
+});
+
+test('spam intake is off by default even if a spam message is returned',()=>{
+  const e=environment({message:message(MID,{labelIds:['SPAM']}),
+    properties:{SERVICEIT_AUTOMATION_ENABLED:'YES'}});
+  const result=e.context.pollAndDispatchB2B();
+  assert.strictEqual(result.dispatched,0);
+  assert.strictEqual(e.calls.dispatch.length,0);
+});
+
+test('opt-in authenticated spam follows normal dedupe path',()=>{
+  const e=environment({message:message(MID,{labelIds:['SPAM']}),
+    properties:{SERVICEIT_AUTOMATION_ENABLED:'YES',SERVICEIT_B2B_AUTHENTICATED_SPAM_ENABLED:'YES'}});
+  assert.strictEqual(e.context.pollAndDispatchB2B().dispatched,1);
+  assert.strictEqual(e.context.pollAndDispatchB2B().dispatched,0);
+  assert.strictEqual(e.calls.dispatch.length,1);
+});
+
+test('opt-in never dispatches trash or an unknown mailbox location',()=>{
+  for (const labels of [['TRASH','SPAM'],null]) {
+    const msg=message();
+    msg.labelIds=labels;
+    const e=environment({message:msg,properties:{SERVICEIT_AUTOMATION_ENABLED:'YES',
+      SERVICEIT_B2B_AUTHENTICATED_SPAM_ENABLED:'YES'}});
+    assert.strictEqual(e.context.pollAndDispatchB2B().dispatched,0);
+    assert.strictEqual(e.calls.dispatch.length,0);
+  }
+});
+
+test('opt-in spam rejects duplicate authentication and misaligned domain clauses',()=>{
+  const valid='mx.google.com; dkim=pass header.i=@b2b-center.ru; dmarc=pass header.from=b2b-center.ru';
+  const cases=[
+    message(MID,{labelIds:['SPAM'],auth:'mx.google.com; dkim=fail; dmarc=fail'}),
+    message(MID,{labelIds:['SPAM'],auth:'fake.example; '+valid}),
+    message(MID,{labelIds:['SPAM'],auth:'mx.google.com; dkim=pass header.i=@evil.example; dkim=fail header.i=@b2b-center.ru; dmarc=pass header.from=b2b-center.ru'}),
+    message(MID,{labelIds:['SPAM'],auth:'mx.google.com; dkim=pass header.i=@b2b-center.ru.evil; dmarc=pass header.from=b2b-center.ru'}),
+    message(MID,{labelIds:['SPAM'],from:'"marketplace@b2b-center.ru" <other@b2b-center.ru>'})
+  ];
+  cases[0].payload.headers.push({name:'Authentication-Results',value:valid});
+  for (const msg of cases) {
+    const e=environment({message:msg,properties:{SERVICEIT_AUTOMATION_ENABLED:'YES',
+      SERVICEIT_B2B_AUTHENTICATED_SPAM_ENABLED:'YES'}});
+    assert.strictEqual(e.context.pollAndDispatchB2B().dispatched,0);
+    assert.strictEqual(e.calls.dispatch.length,0);
+  }
 });
 
 test('non-official source URL is rejected and not dispatched',()=>{

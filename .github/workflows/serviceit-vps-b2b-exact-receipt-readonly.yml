@@ -171,3 +171,16 @@ jobs:
             done
           done
           cat "$file"
+      - name: Observe existing B2B activation lock metadata (no writes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/b2b-exact-receipt/activation-lock"
+          ssh -T -i "$RUNNER_TEMP/b2b-exact-receipt/id" \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/b2b-exact-receipt/hosts" \
+            -o BatchMode=yes -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" 'python3 -B -' \
+            < ops/serviceit_vps_b2b_lock_audit.py > "$file" 2>/dev/null
+          [[ "$(wc -l < "$file")" == 1 ]]
+          grep -xE 'B2B_CLASSIFIER_ACTIVATION_LOCK_METADATA=(YES|NO)' "$file"

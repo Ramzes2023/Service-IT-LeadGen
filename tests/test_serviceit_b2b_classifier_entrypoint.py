@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+fcntl = pytest.importorskip("fcntl")
+
 MODULE = Path(__file__).resolve().parents[1] / "deploy/serviceit-vps-b2b-guarded-cutover.py"
 spec = importlib.util.spec_from_file_location("classifier_entrypoint", MODULE)
 cutover = importlib.util.module_from_spec(spec)
@@ -17,6 +19,10 @@ spec.loader.exec_module(cutover)
 def entry(tmp_path, monkeypatch):
     stage = tmp_path / "serviceit" / "staging" / "b2b-guarded-1234567"
     stage.mkdir(parents=True, mode=0o700)
+    config = tmp_path / "serviceit" / "config"
+    config.mkdir(mode=0o700)
+    lock = config / ".serviceit-five-minute-activate.lock"
+    lock.touch(mode=0o600)
     monkeypatch.setattr(cutover.Path, "home", lambda: tmp_path)
     for name in ("SERVICEIT_B2B_RELEASE_MODE", "SERVICEIT_B2B_RELEASE_PLAN_SHA256",
                  "SERVICEIT_B2B_RELEASE_HEAD_SHA"):
@@ -78,7 +84,7 @@ def entry(tmp_path, monkeypatch):
     monkeypatch.setattr(cutover, "prepare_guarded_classifier_release", prepare)
     monkeypatch.setattr(cutover, "snapshot_classifier_release", phase("snapshot"))
     monkeypatch.setattr(cutover, "switch_guarded_classifier_release", phase("switch"))
-    return SimpleNamespace(stage=stage, plan=plan, bind=bind, events=events, core=core)
+    return SimpleNamespace(stage=stage, plan=plan, bind=bind, events=events, core=core, lock=lock)
 
 
 def test_ordered_entrypoint(entry):
@@ -121,3 +127,62 @@ def test_main_explicit_mode_and_partial_mode_fail_closed(entry, monkeypatch):
         cutover.main()
     monkeypatch.setenv("SERVICEIT_B2B_RELEASE_MODE", "classifier-v1")
     assert cutover.main() == 17
+
+
+def test_existing_activation_lock_blocks_before_docker(entry, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Docker must not be accessed while activation lock is held")
+    monkeypatch.setattr(cutover, "inspect", forbidden)
+    with entry.lock.open("rb+") as existing:
+        fcntl.flock(existing.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(cutover.Blocked, match="CLASSIFIER_ACTIVATION_LOCK_UNAVAILABLE"):
+            cutover.classifier_release_entrypoint("1234567")
+    assert entry.events == []
+
+
+@pytest.mark.parametrize("kind", ["missing", "symlink", "public", "directory"])
+def test_untrusted_activation_lock_fails_closed(entry, monkeypatch, kind):
+    if kind == "missing":
+        entry.lock.unlink()
+    elif kind == "symlink":
+        entry.lock.unlink()
+        target = entry.lock.with_name("unrelated")
+        target.write_text("unchanged")
+        target.chmod(0o600)
+        entry.lock.symlink_to(target)
+    elif kind == "public":
+        entry.lock.chmod(0o644)
+    else:
+        entry.lock.unlink()
+        entry.lock.mkdir()
+    def forbidden(*args, **kwargs):
+        pytest.fail("Docker must not be accessed with an untrusted activation lock")
+    monkeypatch.setattr(cutover, "inspect", forbidden)
+    with pytest.raises(cutover.Blocked, match="CLASSIFIER_ACTIVATION_LOCK_"):
+        cutover.classifier_release_entrypoint("1234567")
+    assert entry.events == []
+    if kind == "missing":
+        assert not entry.lock.exists()
+    elif kind == "symlink":
+        assert target.read_text() == "unchanged"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_activation_lock_held_for_entire_entrypoint_and_released(entry, monkeypatch, failure):
+    def operation(run_id):
+        assert run_id == "1234567"
+        with entry.lock.open("rb+") as competitor:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competitor.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if failure:
+            raise cutover.Blocked("MOCK_RELEASE_FAILURE")
+        return 17
+    monkeypatch.setattr(cutover, "_classifier_release_entrypoint_locked", operation)
+    if failure:
+        with pytest.raises(cutover.Blocked, match="MOCK_RELEASE_FAILURE"):
+            cutover.classifier_release_entrypoint("1234567")
+    else:
+        assert cutover.classifier_release_entrypoint("1234567") == 17
+    with entry.lock.open("rb+") as competitor:
+        fcntl.flock(competitor.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert entry.lock.read_bytes() == b""

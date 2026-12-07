@@ -1050,6 +1050,44 @@ def switch_guarded_classifier_release(stage, run_id, expected, images, container
 
 
 def classifier_release_entrypoint(run_id):
+    """Fence this release against the existing VPS activation lock.
+
+    V37/coordinator and Writer Witness use this same file and flock protocol.
+    Require the existing private regular file: never create, truncate, replace,
+    chmod or unlink a lock in production. Fail before any Docker/PG operation.
+    """
+    import fcntl
+    import stat
+
+    config = Path.home() / "serviceit" / "config"
+    lock_name = ".serviceit-five-minute-activate.lock"
+    dir_fd = None
+    lock_fd = None
+    try:
+        try:
+            dir_fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            lock_fd = os.open(lock_name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+                              | os.O_NONBLOCK, dir_fd=dir_fd)
+            info = os.fstat(lock_fd)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                 and info.st_mode & 0o077 == 0 and info.st_nlink == 1,
+                 "CLASSIFIER_ACTIVATION_LOCK_UNTRUSTED")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = os.stat(lock_name, dir_fd=dir_fd, follow_symlinks=False)
+            need((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
+                 and current.st_nlink == 1,
+                 "CLASSIFIER_ACTIVATION_LOCK_DRIFT")
+        except OSError as exc:
+            raise Blocked("CLASSIFIER_ACTIVATION_LOCK_UNAVAILABLE") from exc
+        return _classifier_release_entrypoint_locked(run_id)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def _classifier_release_entrypoint_locked(run_id):
     """Orchestrate the explicitly selected classifier-only guarded release.
 
     The calling workflow must independently check exact-head CI, the fresh

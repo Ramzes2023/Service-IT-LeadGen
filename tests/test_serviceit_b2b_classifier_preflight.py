@@ -140,6 +140,56 @@ def test_discover_ci_returns_only_successful_ids(monkeypatch):
     assert pre.discover_ci(HEAD) == [12345678, 12345679]
 
 
+def mock_audit_wait(monkeypatch, docs, latest=None):
+    calls = []
+    monkeypatch.setattr(pre, "ref", lambda branch: HEAD)
+    monkeypatch.setattr(pre, "run_doc", lambda run_id: calls.append(run_id) or docs.pop(0))
+    monkeypatch.setattr(pre, "discover_run", lambda *args: latest or audit())
+    monkeypatch.setattr(pre.time, "sleep", lambda _: None)
+    return calls
+
+
+def test_wait_for_exact_running_audit(monkeypatch):
+    running = dict(audit(), status="in_progress", conclusion=None)
+    calls = mock_audit_wait(monkeypatch, [running, audit()])
+    assert pre.wait_for_discovered_audit(running, HEAD, HEAD) == audit()
+    assert calls == [RUN, RUN]
+
+
+@pytest.mark.parametrize("final,code", [
+    (dict(audit(), conclusion="failure"), "RUN_NOT_SUCCESSFUL"),
+    (dict(audit(), run_attempt=13), "AUDIT_ATTEMPT_MOVED"),
+    (dict(audit(), status="cancelled"), "RUN_NOT_SUCCESSFUL"),
+])
+def test_wait_for_audit_fails_closed(monkeypatch, final, code):
+    running = dict(audit(), status="in_progress", conclusion=None)
+    mock_audit_wait(monkeypatch, [running, final])
+    with pytest.raises(ValueError, match=code):
+        pre.wait_for_discovered_audit(running, HEAD, HEAD)
+
+
+def test_wait_for_audit_timeout(monkeypatch):
+    running = dict(audit(), status="queued", conclusion=None)
+    mock_audit_wait(monkeypatch, [running])
+    clock = iter([0, 91])
+    monkeypatch.setattr(pre.time, "monotonic", lambda: next(clock))
+    with pytest.raises(ValueError, match="DISCOVERED_AUDIT_TIMEOUT"):
+        pre.wait_for_discovered_audit(running, HEAD, HEAD)
+
+
+def test_wait_for_audit_never_uses_superseded_run(monkeypatch):
+    mock_audit_wait(monkeypatch, [audit()], latest=dict(audit(), id=RUN + 1))
+    with pytest.raises(ValueError, match="AUDIT_ATTEMPT_MOVED"):
+        pre.wait_for_discovered_audit(audit(), HEAD, HEAD)
+
+
+def test_wait_for_audit_stops_on_ref_change(monkeypatch):
+    mock_audit_wait(monkeypatch, [])
+    monkeypatch.setattr(pre, "ref", lambda branch: "b" * 40)
+    with pytest.raises(ValueError, match="REF_MOVED_DURING_AUDIT"):
+        pre.wait_for_discovered_audit(audit(), HEAD, HEAD)
+
+
 def test_rehearsal_diagnostic_does_not_expose_exception_payload():
     assert pre.diagnostic_code(pre.GateError("STALE_AUDIT")) == "STALE_AUDIT"
     assert pre.diagnostic_code(pre.GateError("untrusted private payload")) == "VALIDATION_FAILED"

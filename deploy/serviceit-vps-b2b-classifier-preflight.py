@@ -61,6 +61,9 @@ SAFE_GATE_CODES = frozenset({
     "CANDIDATE_EQUALS_MAIN",
     "CANDIDATE_MOVED",
     "CI_ATTEMPT_MOVED",
+    "DISCOVERED_AUDIT_TIMEOUT",
+    "AUDIT_ATTEMPT_MOVED",
+    "REF_MOVED_DURING_AUDIT",
     "DISCOVERED_CI_FAILED",
     "DISCOVERED_CI_TIMEOUT",
     "DUPLICATE_ATTESTATION",
@@ -311,6 +314,30 @@ def discover_ci(head):
         time.sleep(10)
 
 
+def wait_for_discovered_audit(selected, old, head):
+    """Wait briefly for the exact latest audit; never fall back to an older run."""
+    audit_id = number(str(selected["id"]))
+    selected_attempt = selected.get("run_attempt")
+    need(type(selected_attempt) is int and selected_attempt > 0, "AUDIT_ATTEMPT_MOVED")
+    deadline = time.monotonic() + 90
+    while True:
+        need(ref("main") == old and ref(BRANCH) == head, "REF_MOVED_DURING_AUDIT")
+        doc = run_doc(audit_id)
+        need(doc.get("id") == audit_id and doc.get("run_attempt") == selected_attempt,
+             "AUDIT_ATTEMPT_MOVED")
+        if doc.get("status") == "completed":
+            # The existing strict provenance and freshness gates still run next.
+            # A failure is never replaced with an earlier success.
+            validate_run(doc, audit_id, AUDIT, old, "main", "issue_comment")
+            latest = discover_run(AUDIT, old, "main", "issue_comment")
+            need(latest is not None and latest.get("id") == audit_id
+                 and latest.get("run_attempt") == selected_attempt, "AUDIT_ATTEMPT_MOVED")
+            return doc
+        need(doc.get("status") in ("queued", "in_progress"), "RUN_NOT_SUCCESSFUL")
+        need(time.monotonic() < deadline, "DISCOVERED_AUDIT_TIMEOUT")
+        time.sleep(5)
+
+
 def main():
     stage("SCOPE")
     head = sha(os.environ["GITHUB_SHA"])
@@ -332,11 +359,12 @@ def main():
         selected = discover_run(AUDIT, old, "main", "issue_comment")
         need(selected is not None, "AUDIT_NOT_FOUND")
         audit_id = number(str(selected["id"]))
+        audit = wait_for_discovered_audit(selected, old, head)
     else:
         ci_ids = [number(os.environ[k]) for k in ("TESTS_RUN_ID", "POSTGRES_RUN_ID")]
         audit_id = number(os.environ["AUDIT_RUN_ID"])
+        audit = run_doc(audit_id)
     stage("AUDIT_PROVENANCE")
-    audit = run_doc(audit_id)
     attempt = validate_run(audit, audit_id, AUDIT, old, "main", "issue_comment")
     jobs = validate_jobs(jobs_doc(audit_id, attempt), audit_id, attempt, old, 1, {"audit"})
     need(len(jobs) == 1, "AMBIGUOUS_AUDIT_JOB")

@@ -36,6 +36,7 @@ PROOFS = {
     "B2B_EXACT_PG_WRITES": "0",
     "B2B_EXACT_WRITER_CRM_WRITES": "0",
     "B2B_EXACT_DUPLICATE_CONTROL": "YES",
+    "B2B_CLASSIFIER_ACTIVATION_LOCK_METADATA": "YES",
 }
 SOURCE = "leadpilot/b2b_email_opportunity_bridge.py"
 BACKUP = "ops/serviceit_vps_pg_backup.py"
@@ -343,7 +344,8 @@ def main():
     steps = {s.get("name") for s in job.get("steps", [])
              if s.get("status") == "completed" and s.get("conclusion") == "success"}
     need({"Read exact V11 blockers and recent CRM without writes",
-          "Read exact installed B2B classifier fingerprints (no writes)"} <= steps,
+          "Read exact installed B2B classifier fingerprints (no writes)",
+          "Observe existing B2B activation lock metadata (no writes)"} <= steps,
          "AUDIT_STEPS_MISSING")
     started, completed = epoch(job["started_at"]), epoch(job["completed_at"])
     now = time.time()

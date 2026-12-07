@@ -88,6 +88,19 @@ def test_bad_audit_value(key, value):
         pre.extract_status(stdout(data), START, END)
 
 
+@pytest.mark.parametrize("value", [None, "NO"])
+def test_activation_lock_requires_actual_positive_attestation(value):
+    data = records()
+    key = "B2B_CLASSIFIER_ACTIVATION_LOCK_METADATA"
+    if value is None:
+        del data[key]
+    else:
+        data[key] = value
+    echo = STAMP + " \x1b[36;1m" + key + "=YES\x1b[0m"
+    with pytest.raises(ValueError):
+        pre.extract_status(echo + "\n" + stdout(data), START, END)
+
+
 def test_missing_record_and_time_window():
     data = records()
     del data["B2B_EXACT_PG_WRITES"]

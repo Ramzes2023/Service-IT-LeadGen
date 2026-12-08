@@ -63,7 +63,8 @@ def assembly(tmp_path, monkeypatch):
             target = argv[argv.index("--tag")+1]
             base = Path(argv[argv.index("-f")+1]).read_text().splitlines()[0].split()[1]
             _, layers, _ = images[base]
-            iid = "sha256:" + ("8" if "receiver" in target else "9") * 64
+            suffix = "8" if "receiver" in target else ("7" if "coordinator" in target else "9")
+            iid = "sha256:" + suffix * 64
             images[target] = images[iid] = (iid, layers + ["sha256:" + "f"*64], new_sha)
             return SimpleNamespace(returncode=0, stdout="")
         raise AssertionError(operation)
@@ -311,3 +312,78 @@ def test_classifier_queue_probe_is_read_only_and_fails_closed(monkeypatch, runni
     assert "SHOW transaction_read_only" in argv[-1]
     assert "state='PENDING'" in argv[-1] and "state='POST_UNCERTAIN'" in argv[-1]
     assert "UPDATE " not in argv[-1] and "INSERT " not in argv[-1]
+
+
+@pytest.fixture
+def three_service_assembly(assembly):
+    stage, expected, old, new, images, live, commands = assembly
+    cid, iid = "3" * 64, "sha256:" + "5" * 64
+    expected[cutover.CORE] = (cid, iid)
+    live[cutover.CORE] = {"Id": cid, "Image": iid, "State": {"Running": True}}
+    images[iid] = (iid, ["sha256:" + "7" * 64], old)
+    return assembly
+
+
+def test_three_service_candidates_are_independently_attested_without_activation(three_service_assembly):
+    stage, expected, old, new, images, live, commands = three_service_assembly
+    result = cutover.prepare_classifier_three_service_candidates(
+        stage, "1234567", expected, old, new)
+    assert set(result) == set(expected)
+    assert len(set(result.values())) == 3
+    for name, candidate in result.items():
+        _, original = expected[name]
+        assert images[candidate][1][:-1] == images[original][1]
+        assert images[candidate][2] == new
+        assert live[name]["Image"] == original
+    assert {cmd[-2] for cmd in commands if cmd[1] == "tag"} == {
+        identity[1] for identity in expected.values()}
+    assert len([cmd for cmd in commands if cmd[1] == "build"]) == 3
+    assert not any(cmd[1] in {"start", "stop", "rename", "rm", "compose", "create"}
+                   for cmd in commands)
+
+
+@pytest.mark.parametrize("drift", ["missing_core", "duplicate_id", "container",
+                                    "image", "image_bytes", "not_running", "restarting"])
+def test_coordinator_drift_blocks_all_three_builds(three_service_assembly, drift):
+    stage, expected, old, new, images, live, commands = three_service_assembly
+    name = cutover.CORE
+    if drift == "missing_core":
+        del expected[name]
+    elif drift == "duplicate_id":
+        expected[name] = (expected[cutover.WRITER][0], expected[name][1])
+    elif drift == "container":
+        live[name]["Id"] = "0" * 64
+    elif drift == "image":
+        live[name]["Image"] = "sha256:" + "0" * 64
+    elif drift == "image_bytes":
+        iid = expected[name][1]
+        _, layers, _ = images[iid]
+        images[iid] = (iid, layers, "b" * 64)
+    elif drift == "not_running":
+        live[name]["State"]["Running"] = False
+    else:
+        live[name]["State"]["Restarting"] = True
+    with pytest.raises(cutover.Blocked):
+        cutover.prepare_classifier_three_service_candidates(stage, "1234567", expected, old, new)
+    assert not any(cmd[1] in {"tag", "build", "start", "stop", "rename", "rm", "compose", "create"}
+                   for cmd in commands)
+
+
+def test_coordinator_runtime_config_drift_blocks_three_service_preparation(
+        three_service_assembly, monkeypatch):
+    stage, expected, old, new, _, _, commands = three_service_assembly
+    original_run = cutover.run
+
+    def altered_run(argv, **kwargs):
+        result = original_run(argv, **kwargs)
+        if "{{json .Config}}" in argv and argv[-1] == "sha256:" + "7" * 64:
+            config = json.loads(result.stdout)
+            config["Entrypoint"] = ["unexpected"]
+            result.stdout = json.dumps(config)
+        return result
+
+    monkeypatch.setattr(cutover, "run", altered_run)
+    with pytest.raises(cutover.Blocked, match="CLASSIFIER_CANDIDATE_CONFIG_DRIFT"):
+        cutover.prepare_classifier_three_service_candidates(stage, "1234567", expected, old, new)
+    assert not any(cmd[1] in {"start", "stop", "rename", "rm", "compose", "create"}
+                   for cmd in commands)

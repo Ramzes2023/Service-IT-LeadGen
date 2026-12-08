@@ -311,13 +311,14 @@ def classifier_image_runtime_config(ref):
     return config
 
 
-def verify_classifier_originals(expected, old_sha):
-    """Check both audited live IDs and their immutable local image bytes."""
-    for name in CLASSIFIER_ROLES:
+def _verify_classifier_originals(expected, old_sha, roles):
+    """Check audited live IDs and their immutable local image bytes."""
+    for name in roles:
         container_id, image_id = expected[name]
         live = inspect(name)
         need(live.get("Id") == container_id and live.get("Image") == image_id
-             and live.get("State", {}).get("Running") is True,
+             and live.get("State", {}).get("Running") is True
+             and not live.get("State", {}).get("Restarting"),
              "CLASSIFIER_ORIGINAL_ID_DRIFT")
         need(classifier_image_id(image_id) == image_id,
              "CLASSIFIER_ORIGINAL_IMAGE_DRIFT")
@@ -328,7 +329,35 @@ def verify_classifier_originals(expected, old_sha):
              "CLASSIFIER_ORIGINAL_SOURCE_DRIFT")
 
 
+def verify_classifier_originals(expected, old_sha):
+    """Preserve the existing two-service production verification contract."""
+    return _verify_classifier_originals(expected, old_sha, CLASSIFIER_ROLES)
+
+
 def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
+    """Prepare receiver/writer only, preserving the existing release contract."""
+    return _prepare_classifier_images(stage, run_id, expected, old_sha, new_sha,
+                                      CLASSIFIER_ROLES, verify_classifier_originals)
+
+
+def prepare_classifier_three_service_candidates(stage, run_id, expected, old_sha, new_sha):
+    """Prepare all three exact role-specific images; never activate them.
+
+    This opt-in helper is not selected by any workflow or live entrypoint.
+    Coordinator activation still requires the existing Compose image pin,
+    shared lock, write fencing and a joint versioned rollback witness.
+    """
+    roles = {**CLASSIFIER_ROLES, CORE: "coordinator"}
+
+    def verify(expected, digest):
+        return _verify_classifier_originals(expected, digest, roles)
+
+    return _prepare_classifier_images(stage, run_id, expected, old_sha, new_sha,
+                                      roles, verify)
+
+
+def _prepare_classifier_images(stage, run_id, expected, old_sha, new_sha,
+                               roles, verify):
     """Build role-specific candidates only; never stop, rename or start live services.
 
     The caller must supply independently audited container/image IDs and exact
@@ -339,12 +368,12 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
     need(re.fullmatch(r"[0-9]{7,16}", run_id) is not None
          and all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (old_sha, new_sha))
          and old_sha != new_sha, "CLASSIFIER_RELEASE_INPUT_INVALID")
-    need(set(expected) == set(CLASSIFIER_ROLES)
+    need(set(expected) == set(roles)
          and all(isinstance(value, tuple) and len(value) == 2
                  and re.fullmatch(r"[a-f0-9]{64}", value[0])
                  and re.fullmatch(r"sha256:[a-f0-9]{64}", value[1])
                  for value in expected.values())
-         and len({value[0] for value in expected.values()}) == len(CLASSIFIER_ROLES),
+         and len({value[0] for value in expected.values()}) == len(roles),
          "CLASSIFIER_BASELINE_INPUT_INVALID")
     stage = Path(stage)
     source = stage / CLASSIFIER
@@ -358,11 +387,11 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
     data = source.read_bytes()
     need(hashlib.sha256(data).hexdigest() == new_sha,
          "CLASSIFIER_STAGED_SOURCE_DRIFT")
-    verify_classifier_originals(expected, old_sha)
+    verify(expected, old_sha)
     baseline_configs = {name: classifier_image_runtime_config(expected[name][1])
-                        for name in CLASSIFIER_ROLES}
+                        for name in roles}
     tags = {}
-    for name, role in CLASSIFIER_ROLES.items():
+    for name, role in roles.items():
         baseline = f"serviceit-b2b-{role}:classifier-base-{run_id}"
         target = f"serviceit-b2b-{role}:classifier-candidate-{run_id}"
         for tag in (baseline, target):
@@ -371,7 +400,7 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
         tags[name] = (baseline, target)
 
     candidates = {}
-    for name, role in CLASSIFIER_ROLES.items():
+    for name, role in roles.items():
         _, image_id = expected[name]
         baseline, target = tags[name]
         build = stage / ("classifier-build-" + role)
@@ -399,7 +428,7 @@ def prepare_classifier_candidates(stage, run_id, expected, old_sha, new_sha):
         need(classifier_image_hash(candidate) == new_sha,
              "CLASSIFIER_CANDIDATE_SOURCE_DRIFT")
         candidates[name] = candidate
-    verify_classifier_originals(expected, old_sha)
+    verify(expected, old_sha)
     for name, (_, target) in tags.items():
         need(classifier_image_id(target) == candidates[name],
              "CLASSIFIER_CANDIDATE_TAG_DRIFT")

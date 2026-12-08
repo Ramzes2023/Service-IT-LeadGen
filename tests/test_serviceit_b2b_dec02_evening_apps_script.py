@@ -49,6 +49,15 @@ CASES = [
     ("Лицензии и сертификаты ТП ПО InfoWatchX", []),
     ("Сертификаты обучения InfoWatch", []),
     ("ПАК ViPNet CoordinatorX", []),
+    # Authenticated Dec 8 invitation 4711087; category only, no write approval.
+    ("Поставка сертификата на консультационные услуги SAP BASIS; на техническую поддержку SUSE Linux Enterprise Server for SAP", ["IT_SUPPORT"]),
+    ("Оказание консультационных услуг SAP BASIS", ["IT_SUPPORT"]),
+    ("Техническая поддержка SUSE Linux Enterprise Server", ["IT_SUPPORT"]),
+    ("Сертификат обучения SAP BASIS", []),
+    ("Консультационные услуги SAP BASISX", []),
+    ("Техническая поддержка SUSE Linux Enterprise ServerX", []),
+    ("Закупка Checkpoint", []),
+    ("Закупка IT оборудования по заявкам 9577 9587 9598 9614 9623 9675 на объект Москва ул Новохохловская 89с3»", ["SERVERS"]),
 ]
 SCRIPT = Path(__file__).resolve().parents[1] / "integrations/apps_script/Code.gs"
 

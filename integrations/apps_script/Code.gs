@@ -426,6 +426,9 @@ function classifyServices_(title) {
   const infoWatchSupport = /(?<![\p{L}\p{N}_])лицензи[\p{L}]*\s+и\s+сертификат[\p{L}]*\s+тп\s+по\s+infowatch(?![\p{L}\p{N}_])/iu;
   if (infoWatchSupport.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
   if (vipnetAppliance.test(title) && result.indexOf("SERVERS") < 0) result.push("SERVERS");
+  // Explicit enterprise platform support; no generic consulting or training.
+  const enterpriseSupport = /(?<![\p{L}\p{N}_])консультационн[\p{L}\p{N}_]*\s+услуг[\p{L}\p{N}_]*\s+sap\s+basis(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])технич[\p{L}\p{N}_]*\s+поддержк[\p{L}\p{N}_]*\s+suse\s+linux\s+enterprise\s+server(?![\p{L}\p{N}_])/iu;
+  if (enterpriseSupport.test(title) && result.indexOf("IT_SUPPORT") < 0) result.push("IT_SUPPORT");
   const context = new RegExp(
     "(?<!" + WORD + ")1[сc](?!" + WORD + ")|1[сc]:|битрикс[\\s-]*24|" +
     "(?<!" + WORD + ")(?:crm|срм|api|erp|wms|эдо|ккт|ит|it|субд)(?!" + WORD + ")|" +

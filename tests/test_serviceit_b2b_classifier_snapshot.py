@@ -86,3 +86,76 @@ def test_queue_drift_after_archive_blocks_witness(snapshot, monkeypatch):
         cutover.snapshot_classifier_release(*args)
     assert list(args[0].glob("*.dump"))
     assert not list(args[0].glob("rollback-*.json"))
+
+
+@pytest.fixture
+def coordinator_snapshot(snapshot, tmp_path, monkeypatch):
+    args, events = snapshot
+    stage = args[0]
+    home = tmp_path / "home"
+    config = home / "serviceit" / "config"
+    config.mkdir(parents=True)
+    monkeypatch.setattr(cutover.Path, "home", lambda: home)
+    original_image = "sha256:" + "c"*64
+    candidate_image = "sha256:" + "d"*64
+    def pin(image):
+        return ('services:\n  coordinator:\n    image: "' + image
+                + '"\n    pull_policy: never\n').encode("ascii")
+    old, new = pin(original_image), pin(candidate_image)
+    for path, data in (
+        (stage / "coordinator-pin-original.yml", old),
+        (stage / "coordinator-pin-candidate.yml", new),
+        (config / "native-five-minute-core-image.compose.yml", old),
+    ):
+        path.write_bytes(data)
+        path.chmod(0o600)
+    monkeypatch.setattr(cutover, "_verify_classifier_originals",
+                        lambda *args: events.append("core-original"))
+    monkeypatch.setattr(cutover, "classifier_image_id", lambda ref: ref)
+    witness = {"schema": 1, "original_id": "f"*64,
+               "original_image": original_image, "candidate_image": candidate_image,
+               "original_pin_sha256": hashlib.sha256(old).hexdigest(),
+               "candidate_pin_sha256": hashlib.sha256(new).hexdigest()}
+    return args, events, witness, config
+
+
+def test_joint_snapshot_binds_core_pin_and_images(coordinator_snapshot):
+    args, events, pin, _ = coordinator_snapshot
+    result = cutover.snapshot_classifier_release(*args, coordinator_witness=pin)
+    witness = json.loads(result.read_text())
+    assert witness["schema"] == 2
+    assert witness["coordinator_pin"] == pin
+    assert witness["pg_archive_sha256"] == hashlib.sha256(b"PGDMP").hexdigest()
+    assert events.count("core-original") == 2
+    # The old switch must fail before any Docker operation.
+    with pytest.raises(cutover.Blocked, match="SWITCH_MANIFEST_DRIFT"):
+        cutover.switch_guarded_classifier_release(*args)
+
+
+@pytest.mark.parametrize("filename", ["coordinator-pin-original.yml",
+                                     "coordinator-pin-candidate.yml"])
+def test_joint_snapshot_rejects_staged_pin_drift(coordinator_snapshot, filename):
+    args, events, pin, _ = coordinator_snapshot
+    (args[0] / filename).write_bytes(b"unexpected")
+    with pytest.raises(cutover.Blocked, match="SNAPSHOT_CORE_PIN_DRIFT"):
+        cutover.snapshot_classifier_release(*args, coordinator_witness=pin)
+    assert not list(args[0].glob("*.dump"))
+
+
+def test_joint_snapshot_rejects_core_id_mismatch(coordinator_snapshot):
+    args, events, pin, _ = coordinator_snapshot
+    pin["original_id"] = "e"*64
+    with pytest.raises(cutover.Blocked, match="SNAPSHOT_CORE_WITNESS_ID_DRIFT"):
+        cutover.snapshot_classifier_release(*args, coordinator_witness=pin)
+    assert not list(args[0].glob("*.dump"))
+
+
+def test_joint_snapshot_rejects_live_pin_drift_after_archive(coordinator_snapshot, monkeypatch):
+    args, events, pin, config = coordinator_snapshot
+    def queue(*unused):
+        (config / "native-five-minute-core-image.compose.yml").write_bytes(b"changed")
+    monkeypatch.setattr(cutover, "classifier_queue_preflight", queue)
+    with pytest.raises(cutover.Blocked, match="SNAPSHOT_CORE_PIN_DRIFT"):
+        cutover.snapshot_classifier_release(*args, coordinator_witness=pin)
+    assert list(args[0].glob("*.dump"))
+    assert not list(args[0].glob("rollback-*.json"))

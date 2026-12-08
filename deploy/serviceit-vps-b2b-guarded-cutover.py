@@ -880,8 +880,50 @@ def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
             "candidate_pin_sha256": hashlib.sha256(next_data).hexdigest()}
 
 
+def attest_classifier_snapshot_coordinator(stage, witness, old_sha, new_sha):
+    """Read-only revalidation of the immutable Compose pin witness.
+
+    Never render or persist secret-bearing Compose data here. This helper
+    does not install a pin, start a service, or authorize a release.
+    """
+    need(isinstance(witness, dict) and set(witness) == {
+        "schema", "original_id", "original_image", "candidate_image",
+        "original_pin_sha256", "candidate_pin_sha256"
+    } and witness.get("schema") == 1
+        and all(isinstance(witness[k], str) for k in witness if k != "schema")
+        and re.fullmatch(r"[a-f0-9]{64}", witness["original_id"])
+        and all(re.fullmatch(r"sha256:[a-f0-9]{64}", witness[k])
+                for k in ("original_image", "candidate_image"))
+        and witness["original_image"] != witness["candidate_image"]
+        and all(re.fullmatch(r"[a-f0-9]{64}", witness[k])
+                for k in ("original_pin_sha256", "candidate_pin_sha256")),
+        "CLASSIFIER_SNAPSHOT_CORE_WITNESS_INVALID")
+    stage = Path(stage)
+    live_pin = Path.home() / "serviceit/config/native-five-minute-core-image.compose.yml"
+    for path, key, image_key in (
+        (stage / "coordinator-pin-original.yml", "original_pin_sha256", "original_image"),
+        (stage / "coordinator-pin-candidate.yml", "candidate_pin_sha256", "candidate_image"),
+        (live_pin, "original_pin_sha256", "original_image"),
+    ):
+        expected_bytes = ('services:\n  coordinator:\n    image: "'
+                          + witness[image_key]
+                          + '"\n    pull_policy: never\n').encode("ascii")
+        need(path.is_file() and not path.is_symlink()
+             and path.stat().st_uid == os.geteuid()
+             and path.stat().st_mode & 0o077 == 0
+             and path.stat().st_size == len(expected_bytes)
+             and path.read_bytes() == expected_bytes
+             and hashlib.sha256(expected_bytes).hexdigest() == witness[key],
+             "CLASSIFIER_SNAPSHOT_CORE_PIN_DRIFT")
+    original = (witness["original_id"], witness["original_image"])
+    _verify_classifier_originals({CORE: original}, old_sha, {CORE: "coordinator"})
+    need(classifier_image_id(witness["candidate_image"]) == witness["candidate_image"]
+         and classifier_image_hash(witness["candidate_image"]) == new_sha,
+         "CLASSIFIER_SNAPSHOT_CORE_IMAGE_DRIFT")
+
+
 def snapshot_classifier_release(stage, run_id, expected, images, containers,
-                                old_sha, new_sha, backup_sha):
+                                old_sha, new_sha, backup_sha, *, coordinator_witness=None):
     """Create a fresh local PG archive and durable, secret-free rollback witness.
 
     Only the independently reviewed, staged backup utility may run. No restore,
@@ -917,7 +959,20 @@ def snapshot_classifier_release(stage, run_id, expected, images, containers,
          and core.get("State", {}).get("Running") is True,
          "CLASSIFIER_SNAPSHOT_CORE_UNHEALTHY")
 
+    # Optional schema 2 is deliberately incompatible with the existing
+    # two-service switch. It records a joint rollback witness, not permission
+    # to activate a coordinator pin.
+    if coordinator_witness is not None:
+        need(isinstance(coordinator_witness, dict),
+             "CLASSIFIER_SNAPSHOT_CORE_WITNESS_INVALID")
+        coordinator_witness = dict(coordinator_witness)
+
     def attest():
+        if coordinator_witness is not None:
+            attest_classifier_snapshot_coordinator(
+                stage, coordinator_witness, old_sha, new_sha)
+            need(coordinator_witness["original_id"] == core_id,
+                 "CLASSIFIER_SNAPSHOT_CORE_WITNESS_ID_DRIFT")
         verify_classifier_originals(expected, old_sha)
         for name in CLASSIFIER_ROLES:
             verify_classifier_container_candidate(
@@ -961,6 +1016,9 @@ def snapshot_classifier_release(stage, run_id, expected, images, containers,
                 for name in CLASSIFIER_ROLES
             },
         }
+        if coordinator_witness is not None:
+            witness["schema"] = 2
+            witness["coordinator_pin"] = coordinator_witness
         descriptor = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                              | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:

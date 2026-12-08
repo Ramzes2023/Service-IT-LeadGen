@@ -765,6 +765,121 @@ def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha
 
 
 
+
+def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
+                                               old_sha, new_sha):
+    """Inactive preflight only: stage exact old/new Compose pins, never activate.
+
+    The native coordinator is Compose-managed (unlike the two B2B workers).
+    Preserve the existing immutable pin format and compare the entire rendered
+    configuration in memory. A successful witness is not a cutover gate.
+    The caller must hold the existing host activation lock when integrating
+    this helper into a future joint snapshot and switch.
+    """
+    stage = Path(stage)
+    need(stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid()
+         and stage.stat().st_mode & 0o077 == 0
+         and isinstance(expected, tuple) and len(expected) == 2
+         and re.fullmatch(r"[a-f0-9]{64}", expected[0])
+         and all(re.fullmatch(r"sha256:[a-f0-9]{64}", v)
+                 for v in (expected[1], candidate_image))
+         and expected[1] != candidate_image
+         and all(re.fullmatch(r"[a-f0-9]{64}", v) for v in (old_sha, new_sha))
+         and old_sha != new_sha, "CLASSIFIER_CORE_PIN_INPUT_INVALID")
+    root = Path.home() / "serviceit"
+    pin = root / "config/native-five-minute-core-image.compose.yml"
+    envfile = root / "config/vps.env"
+    for private in (pin, envfile):
+        need(private.is_file() and not private.is_symlink()
+             and private.stat().st_uid == os.geteuid()
+             and private.stat().st_mode & 0o077 == 0,
+             "CLASSIFIER_CORE_PIN_PRIVATE_FILE_REQUIRED")
+
+    def get_paths():
+        live = inspect(CORE)
+        labels = live.get("Config", {}).get("Labels", {})
+        need(live.get("Id") == expected[0] and live.get("Image") == expected[1]
+             and live.get("State", {}).get("Running") is True
+             and isinstance(labels, dict)
+             and labels.get("com.docker.compose.project") == "serviceit-leadgen-vps"
+             and labels.get("com.docker.compose.service") == "coordinator",
+             "CLASSIFIER_CORE_PIN_IDENTITY_DRIFT")
+        raw = labels.get("com.docker.compose.project.config_files")
+        need(isinstance(raw, str), "CLASSIFIER_CORE_PIN_LABEL_MISSING")
+        paths = [Path(v.strip()) for v in raw.split(",") if v.strip()]
+        need(2 <= len(paths) <= 12 and pin in paths[1:]
+             and len(paths) == len(set(paths))
+             and all(p.is_absolute() and p.is_file() and not p.is_symlink()
+                     and p.resolve().is_relative_to(root.resolve()) for p in paths),
+             "CLASSIFIER_CORE_PIN_PATHS_UNTRUSTED")
+        return paths
+
+    def render(paths):
+        cmd = ["docker", "compose", "--env-file", str(envfile)]
+        for p in paths:
+            cmd.extend(("-f", str(p)))
+        try:
+            result = json.loads(run(cmd + ["config", "--format", "json"]).stdout)
+        except (ValueError, TypeError):
+            raise Blocked("CLASSIFIER_CORE_PIN_RENDER_INVALID") from None
+        need(isinstance(result, dict) and isinstance(result.get("services"), dict)
+             and isinstance(result["services"].get("coordinator"), dict),
+             "CLASSIFIER_CORE_PIN_RENDER_INVALID")
+        return result
+
+    def pin_bytes(image):
+        return ('services:\n  coordinator:\n    image: "' + image
+                + '"\n    pull_policy: never\n').encode("ascii")
+
+    def stage_pin(path, data):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    old_data, next_data = pin_bytes(expected[1]), pin_bytes(candidate_image)
+    original, trial_pin = stage / "coordinator-pin-original.yml", stage / "coordinator-pin-candidate.yml"
+    need(not original.exists() and not original.is_symlink()
+         and not trial_pin.exists() and not trial_pin.is_symlink(),
+         "CLASSIFIER_CORE_PIN_STAGE_EXISTS")
+    need(pin.read_bytes() == old_data, "CLASSIFIER_CORE_PIN_FORMAT_DRIFT")
+    _verify_classifier_originals({CORE: expected}, old_sha, {CORE: "coordinator"})
+    need(classifier_image_id(candidate_image) == candidate_image
+         and classifier_image_hash(candidate_image) == new_sha,
+         "CLASSIFIER_CORE_PIN_CANDIDATE_DRIFT")
+    paths = get_paths()
+    before = render(paths)
+    need(before["services"]["coordinator"].get("image") == expected[1]
+         and before["services"]["coordinator"].get("pull_policy") == "never",
+         "CLASSIFIER_CORE_PIN_OLD_IMAGE_DRIFT")
+    stage_pin(trial_pin, next_data)
+    # Replace the pin in its original precedence position, not at the end.
+    trial = render([trial_pin if p == pin else p for p in paths])
+    before["services"]["coordinator"]["image"] = candidate_image
+    need(trial == before, "CLASSIFIER_CORE_PIN_NON_IMAGE_DRIFT")
+    before["services"]["coordinator"]["image"] = expected[1]
+    need(get_paths() == paths and pin.read_bytes() == old_data
+         and render(paths) == before,
+         "CLASSIFIER_CORE_PIN_ORIGINAL_DRIFT")
+    _verify_classifier_originals({CORE: expected}, old_sha, {CORE: "coordinator"})
+    need(classifier_image_id(candidate_image) == candidate_image
+         and classifier_image_hash(candidate_image) == new_sha,
+         "CLASSIFIER_CORE_PIN_CANDIDATE_DRIFT")
+    stage_pin(original, old_data)
+    fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    # Only non-secret immutable identifiers; never serialize rendered config.
+    return {"schema": 1, "original_id": expected[0],
+            "original_image": expected[1], "candidate_image": candidate_image,
+            "original_pin_sha256": hashlib.sha256(old_data).hexdigest(),
+            "candidate_pin_sha256": hashlib.sha256(next_data).hexdigest()}
+
+
 def snapshot_classifier_release(stage, run_id, expected, images, containers,
                                 old_sha, new_sha, backup_sha):
     """Create a fresh local PG archive and durable, secret-free rollback witness.

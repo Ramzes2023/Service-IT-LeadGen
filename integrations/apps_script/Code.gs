@@ -423,6 +423,8 @@ function classifyServices_(title) {
   const consultantPlus = /(?:поставк|сопровождени|адаптаци|продлени|предоставлени)[\p{L}]*.{0,180}консультант\s*плюс(?![\p{L}\p{N}_])|консультант\s*плюс(?![\p{L}\p{N}_]).{0,100}(?:сопровождени|адаптаци|поставк|продлени|лицензи)[\p{L}]*/iu;
   const vipnetAppliance = /^\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*$/iu;
   if (consultantPlus.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
+  const infoWatchSupport = /(?<![\p{L}\p{N}_])лицензи[\p{L}]*\s+и\s+сертификат[\p{L}]*\s+тп\s+по\s+infowatch(?![\p{L}\p{N}_])/iu;
+  if (infoWatchSupport.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
   if (vipnetAppliance.test(title) && result.indexOf("SERVERS") < 0) result.push("SERVERS");
   const context = new RegExp(
     "(?<!" + WORD + ")1[сc](?!" + WORD + ")|1[сc]:|битрикс[\\s-]*24|" +

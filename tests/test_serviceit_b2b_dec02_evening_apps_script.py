@@ -42,6 +42,12 @@ CASES = [
     ("ЗнЗ-26-4528 ПАК ViPNet Coordinator", ["SERVERS"]),
     ("ПАК ViPNet Coordinator.", ["SERVERS"]),
     ("Вакансия инженера ViPNet Coordinator", []),
+    # Authenticated Dec 7 evening digest; no location or CRM approval implied.
+    ("Выбор поставщика услуг по сервисной поддержке серверного оборудования", ["IT_SUPPORT", "SERVERS"]),
+    ("Платформа развития сотрудников на основе навыков (skills-based learning)", []),
+    ("Лицензии и сертификаты ТП ПО InfoWatch", ["LICENSES"]),
+    ("Лицензии и сертификаты ТП ПО InfoWatchX", []),
+    ("Сертификаты обучения InfoWatch", []),
     ("ПАК ViPNet CoordinatorX", []),
 ]
 SCRIPT = Path(__file__).resolve().parents[1] / "integrations/apps_script/Code.gs"

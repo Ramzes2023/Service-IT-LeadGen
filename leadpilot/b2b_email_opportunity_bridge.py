@@ -119,6 +119,13 @@ def classify_services(title: str) -> list[str]:
         r"\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*", title, re.I,
     ):
         groups.append("SERVERS")
+    # Explicit enterprise platform support, not generic consulting or training.
+    if "IT_SUPPORT" not in groups and re.search(
+        r"(?<!\w)консультационн\w*\s+услуг\w*\s+sap\s+basis(?!\w)"
+        r"|(?<!\w)технич\w*\s+поддержк\w*\s+suse\s+linux\s+enterprise\s+server(?!\w)",
+        title, re.I,
+    ):
+        groups.append("IT_SUPPORT")
     if IT_CONTEXT.search(title) and IT_INTEGRATION.search(title):
         groups.append("INTEGRATION")
     return sorted(groups)

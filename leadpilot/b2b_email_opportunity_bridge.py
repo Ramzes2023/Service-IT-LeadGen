@@ -126,7 +126,18 @@ def classify_services(title: str) -> list[str]:
         title, re.I,
     ):
         groups.append("IT_SUPPORT")
-    if IT_CONTEXT.search(title) and IT_INTEGRATION.search(title):
+    # Explicit Dec 8 digest subjects; do not infer geography from the title fit.
+    if "IT_SUPPORT" not in groups and re.search(
+        r"(?<!\w)технич\w*\s+обслуживан\w*\s+печатн\w*\s+оборудован\w*\s+в\s+офис\w*"
+        r"|(?<!\w)технич\w*\s+поддержк\w*\s+программ\w*\s+для\s+эвм\s+pilot-bim(?!\w)",
+        title, re.I,
+    ):
+        groups.append("IT_SUPPORT")
+    print_management = re.search(
+        r"(?<!\w)внедрени\w*\s+по\s+для\s+централизованн\w*\s+управлени\w*\s+и\s+контрол\w*\s+печат\w*,\s*копировани\w*\s+и\s+сканировани\w*",
+        title, re.I,
+    )
+    if (IT_CONTEXT.search(title) and IT_INTEGRATION.search(title)) or print_management:
         groups.append("INTEGRATION")
     return sorted(groups)
 

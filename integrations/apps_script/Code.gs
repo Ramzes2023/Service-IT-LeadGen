@@ -445,7 +445,11 @@ function classifyServices_(title) {
     "|обмен" + suffix + "\\s+данными|экстрактор" + suffix,
     "iu"
   );
-  if (context.test(title) && integration.test(title)) result.push("INTEGRATION");
+  // Explicit Dec 8 digest subjects; category fit is not geography approval.
+  const officeSupport = /(?<![\p{L}\p{N}_])технич[\p{L}\p{N}_]*\s+обслуживан[\p{L}\p{N}_]*\s+печатн[\p{L}\p{N}_]*\s+оборудован[\p{L}\p{N}_]*\s+в\s+офис[\p{L}\p{N}_]*|(?<![\p{L}\p{N}_])технич[\p{L}\p{N}_]*\s+поддержк[\p{L}\p{N}_]*\s+программ[\p{L}\p{N}_]*\s+для\s+эвм\s+pilot-bim(?![\p{L}\p{N}_])/iu;
+  if (officeSupport.test(title) && result.indexOf("IT_SUPPORT") < 0) result.push("IT_SUPPORT");
+  const printManagement = /(?<![\p{L}\p{N}_])внедрени[\p{L}\p{N}_]*\s+по\s+для\s+централизованн[\p{L}\p{N}_]*\s+управлени[\p{L}\p{N}_]*\s+и\s+контрол[\p{L}\p{N}_]*\s+печат[\p{L}\p{N}_]*,\s*копировани[\p{L}\p{N}_]*\s+и\s+сканировани[\p{L}\p{N}_]*/iu;
+  if ((context.test(title) && integration.test(title)) || printManagement.test(title)) result.push("INTEGRATION");
   return result.sort();
 }
 

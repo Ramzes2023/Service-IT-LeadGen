@@ -110,6 +110,11 @@ def classify_services(title: str) -> list[str]:
         title, re.I,
     ):
         groups.append("LICENSES")
+    if "LICENSES" not in groups and re.search(
+        r"(?<!\w)лицензи[^\W\d_]*\s+и\s+сертификат[^\W\d_]*\s+тп\s+по\s+infowatch(?!\w)",
+        title, re.I,
+    ):
+        groups.append("LICENSES")
     if "SERVERS" not in groups and re.fullmatch(
         r"\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*", title, re.I,
     ):

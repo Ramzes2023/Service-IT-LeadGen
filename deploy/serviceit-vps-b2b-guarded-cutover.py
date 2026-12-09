@@ -1032,6 +1032,81 @@ def transition_classifier_coordinator_pin(stage, witness, *, target):
     return witness[target + "_image"]
 
 
+def reconcile_classifier_coordinator_pin(stage, witness):
+    """Read-only pin reconciliation after an uncertain transition.
+
+    Return only "original" or "candidate" for a byte-exact, trusted live pin.
+    Any unknown or inaccessible state blocks automatic recovery. The caller
+    must hold the shared activation lock and independently reconcile container
+    and Compose state before deciding on a rollback. Never retry a write here.
+    """
+    import stat
+
+    need(isinstance(witness, dict)
+         and set(witness) == {
+             "schema", "original_id", "original_image", "candidate_image",
+             "original_pin_sha256", "candidate_pin_sha256"
+         } and type(witness["schema"]) is int and witness["schema"] == 1
+         and all(isinstance(witness[k], str) for k in witness if k != "schema")
+         and re.fullmatch(r"[a-f0-9]{64}", witness["original_id"])
+         and witness["original_image"] != witness["candidate_image"]
+         and all(re.fullmatch(r"sha256:[a-f0-9]{64}", witness[k + "_image"])
+                 and re.fullmatch(r"[a-f0-9]{64}", witness[k + "_pin_sha256"])
+                 for k in ("original", "candidate")),
+         "CLASSIFIER_CORE_PIN_RECONCILE_WITNESS_INVALID")
+    stage = Path(stage)
+    root = Path.home() / "serviceit"
+    folder = root / "config"
+    live = folder / "native-five-minute-core-image.compose.yml"
+    data = {}
+    for kind in ("original", "candidate"):
+        data[kind] = ('services:\n  coordinator:\n    image: "'
+                      + witness[kind + "_image"]
+                      + '"\n    pull_policy: never\n').encode("ascii")
+        need(hashlib.sha256(data[kind]).hexdigest()
+             == witness[kind + "_pin_sha256"],
+             "CLASSIFIER_CORE_PIN_RECONCILE_DIGEST_DRIFT")
+
+    def read_private(path):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            need(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
+                 and meta.st_mode & 0o077 == 0 and meta.st_nlink == 1
+                 and meta.st_size == len(data["original"]),
+                 "CLASSIFIER_CORE_PIN_RECONCILE_FILE_UNTRUSTED")
+            value = stream.read(len(data["original"]) + 1)
+            current = os.stat(path, follow_symlinks=False)
+            need((current.st_dev, current.st_ino, current.st_size,
+                  current.st_mtime_ns, current.st_ctime_ns)
+                 == (meta.st_dev, meta.st_ino, meta.st_size,
+                     meta.st_mtime_ns, meta.st_ctime_ns),
+                 "CLASSIFIER_CORE_PIN_RECONCILE_FILE_DRIFT")
+            return value
+
+    try:
+        for directory in (root, folder, stage):
+            need(directory.is_dir() and not directory.is_symlink()
+                 and directory.stat().st_uid == os.geteuid()
+                 and directory.stat().st_mode & 0o022 == 0,
+                 "CLASSIFIER_CORE_PIN_RECONCILE_DIRECTORY_UNTRUSTED")
+        need(stage.stat().st_mode & 0o077 == 0,
+             "CLASSIFIER_CORE_PIN_RECONCILE_DIRECTORY_UNTRUSTED")
+        for kind in ("original", "candidate"):
+            need(read_private(stage / ("coordinator-pin-" + kind + ".yml"))
+                 == data[kind], "CLASSIFIER_CORE_PIN_RECONCILE_STAGED_DRIFT")
+        value = read_private(live)
+        matches = [kind for kind in data if value == data[kind]]
+        need(len(matches) == 1, "CLASSIFIER_CORE_PIN_RECONCILE_UNKNOWN")
+        for kind in ("original", "candidate"):
+            need(read_private(stage / ("coordinator-pin-" + kind + ".yml"))
+                 == data[kind], "CLASSIFIER_CORE_PIN_RECONCILE_STAGED_DRIFT")
+        need(read_private(live) == value, "CLASSIFIER_CORE_PIN_RECONCILE_FILE_DRIFT")
+        return matches[0]
+    except OSError:
+        raise Blocked("CLASSIFIER_CORE_PIN_RECONCILE_IO_UNCERTAIN") from None
+
+
 def attest_classifier_snapshot_coordinator(stage, witness, old_sha, new_sha):
     """Read-only revalidation of the immutable Compose pin witness.
 

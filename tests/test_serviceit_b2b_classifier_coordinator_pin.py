@@ -213,3 +213,88 @@ def test_promotion_refuses_missing_whole_project_witness(pin_case):
     with pytest.raises(cutover.Blocked, match="COMPOSE_WITNESS_UNTRUSTED"):
         cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
     assert pin.read_bytes() == old_bytes
+
+
+def test_reconcile_pin_is_read_only_for_both_exact_states(pin_case, monkeypatch):
+    args, pin, old_bytes, _, _ = pin_case
+    stage = args[0]
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    assert cutover.reconcile_classifier_coordinator_pin(stage, witness) == "original"
+    cutover.transition_classifier_coordinator_pin(stage, witness, target="candidate")
+    candidate = pin.read_bytes()
+
+    def no_write(*a, **k):
+        pytest.fail("reconciliation must never replace a file or run Docker")
+
+    monkeypatch.setattr(cutover.os, "replace", no_write)
+    monkeypatch.setattr(cutover, "run", no_write)
+    assert cutover.reconcile_classifier_coordinator_pin(stage, witness) == "candidate"
+    assert pin.read_bytes() == candidate
+    assert (stage / "coordinator-pin-original.yml").read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_reconcile_after_uncertain_pin_replace(pin_case, monkeypatch, applied):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    real_replace = cutover.os.replace
+    calls = []
+
+    def uncertain(source, destination):
+        calls.append(destination)
+        if applied:
+            real_replace(source, destination)
+        raise OSError("uncertain")
+
+    monkeypatch.setattr(cutover.os, "replace", uncertain)
+    with pytest.raises(cutover.Blocked, match="TRANSITION_IO_UNCERTAIN"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert cutover.reconcile_classifier_coordinator_pin(args[0], witness) == (
+        "candidate" if applied else "original")
+    assert calls == [pin]
+    assert (pin.read_bytes() != old_bytes) == applied
+
+
+def test_reconcile_unknown_same_length_pin_blocks(pin_case):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    unknown = old_bytes.replace(b"1" * 64, b"9" * 64)
+    pin.write_bytes(unknown)
+    with pytest.raises(cutover.Blocked, match="RECONCILE_UNKNOWN"):
+        cutover.reconcile_classifier_coordinator_pin(args[0], witness)
+    assert pin.read_bytes() == unknown
+
+
+@pytest.mark.parametrize("target", ["coordinator-pin-original.yml",
+                                    "coordinator-pin-candidate.yml"])
+def test_reconcile_refuses_staged_drift(pin_case, target):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    path = args[0] / target
+    path.write_bytes(b"x" * len(path.read_bytes()))
+    with pytest.raises(cutover.Blocked, match="RECONCILE_STAGED_DRIFT"):
+        cutover.reconcile_classifier_coordinator_pin(args[0], witness)
+    assert pin.read_bytes() == old_bytes
+
+
+def test_reconcile_refuses_hardlinked_live_pin(pin_case):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    alias = pin.parent / "alias.yml"
+    cutover.os.link(pin, alias)
+    with pytest.raises(cutover.Blocked, match="RECONCILE_FILE_UNTRUSTED"):
+        cutover.reconcile_classifier_coordinator_pin(args[0], witness)
+    assert alias.read_bytes() == old_bytes
+
+
+def test_reconcile_refuses_live_symlink(pin_case):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    alias = pin.parent / "alias.yml"
+    alias.write_bytes(old_bytes)
+    alias.chmod(0o600)
+    pin.unlink()
+    pin.symlink_to(alias)
+    with pytest.raises(cutover.Blocked, match="RECONCILE_IO_UNCERTAIN"):
+        cutover.reconcile_classifier_coordinator_pin(args[0], witness)
+    assert pin.is_symlink() and alias.read_bytes() == old_bytes

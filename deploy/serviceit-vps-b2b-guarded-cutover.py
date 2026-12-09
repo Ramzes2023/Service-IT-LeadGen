@@ -1226,14 +1226,10 @@ def prepare_guarded_classifier_three_service_release(
     return images, containers, manifest
 
 
-def switch_guarded_classifier_release(stage, run_id, expected, images, containers,
-                                      old_sha, new_sha, backup_sha):
-    """Promote only prepared exact-ID containers; preserve all rollback evidence.
-
-    The caller must have independently verified the existing release gate,
-    watchdog/concurrency fencing, and exact-head CI. This function is not yet
-    called by main() or the deployed workflow. Never replay B2B or restore PG.
-    """
+def _load_classifier_switch_witness(stage, run_id, expected, images, containers,
+                                    old_sha, new_sha, backup_sha, *, schema):
+    """Common read-only archive and exact worker identity gate; no activation."""
+    need(schema in (1, 2), "CLASSIFIER_SWITCH_SCHEMA_INVALID")
     stage = Path(stage)
     need(re.fullmatch(r"[0-9]{7,16}", run_id) is not None
          and set(expected) == set(images) == set(containers) == set(CLASSIFIER_ROLES)
@@ -1259,9 +1255,18 @@ def switch_guarded_classifier_release(stage, run_id, expected, images, container
          and manifest.stat().st_mode & 0o077 == 0
          and 0 < manifest.stat().st_size <= 20000,
          "CLASSIFIER_SWITCH_MANIFEST_UNTRUSTED")
-    witness = json.loads(manifest.read_text(encoding="utf-8"))
+    def unique_keys(pairs):
+        values = {}
+        for key, value in pairs:
+            need(key not in values, "CLASSIFIER_SWITCH_MANIFEST_DUPLICATE_KEY")
+            values[key] = value
+        return values
+
+    witness = json.loads(manifest.read_text(encoding="utf-8"),
+                         object_pairs_hook=unique_keys)
     need(isinstance(witness, dict)
-         and witness.get("schema") == 1 and witness.get("run_id") == run_id
+         and type(witness.get("schema")) is int
+         and witness["schema"] == schema and witness.get("run_id") == run_id
          and witness.get("old_classifier_sha256") == old_sha
          and witness.get("new_classifier_sha256") == new_sha
          and witness.get("backup_utility_sha256") == backup_sha
@@ -1295,6 +1300,68 @@ def switch_guarded_classifier_release(stage, run_id, expected, images, container
     core_id = witness.get("coordinator_id")
     need(isinstance(core_id, str) and re.fullmatch(r"[a-f0-9]{64}", core_id),
          "CLASSIFIER_SWITCH_CORE_INVALID")
+
+    need(core_id not in ids, "CLASSIFIER_SWITCH_CORE_ID_COLLISION")
+    if schema == 2:
+        pin = witness.get("coordinator_pin")
+        need(isinstance(pin, dict) and pin.get("original_id") == core_id,
+             "CLASSIFIER_SWITCH_CORE_WITNESS_DRIFT")
+    else:
+        need("coordinator_pin" not in witness, "CLASSIFIER_SWITCH_UNEXPECTED_CORE_PIN")
+    return witness, backup_names, candidate_names
+
+
+def attest_guarded_classifier_three_service_switch(
+        stage, run_id, expected, images, containers, old_sha, new_sha, backup_sha):
+    """Revalidate a joint schema-2 snapshot immediately before a future switch.
+
+    No pin write, container lifecycle operation or CRM/PG mutation is allowed.
+    The existing two-service switch and live entrypoint remain unchanged in
+    scope. The caller must still hold the shared lock and independently fence
+    the coordinator, watchdog and workers before any lifecycle operation.
+    """
+    roles = {**CLASSIFIER_ROLES, CORE: "coordinator"}
+    need(set(expected) == set(images) == set(roles)
+         and set(containers) == set(CLASSIFIER_ROLES),
+         "CLASSIFIER_JOINT_SWITCH_ROLES_INVALID")
+    workers = {name: expected[name] for name in CLASSIFIER_ROLES}
+    worker_images = {name: images[name] for name in CLASSIFIER_ROLES}
+    witness, _, _ = _load_classifier_switch_witness(
+        stage, run_id, workers, worker_images, containers,
+        old_sha, new_sha, backup_sha, schema=2)
+    pin = witness["coordinator_pin"]
+    need(isinstance(expected[CORE], tuple) and len(expected[CORE]) == 2
+         and (pin.get("original_id"), pin.get("original_image")) == expected[CORE]
+         and pin.get("candidate_image") == images[CORE],
+         "CLASSIFIER_JOINT_SWITCH_CORE_BINDING_DRIFT")
+    attest_classifier_snapshot_coordinator(stage, pin, old_sha, new_sha)
+    _attest_classifier_coordinator_compose_for_promotion(stage, pin)
+    verify_classifier_originals(workers, old_sha)
+    for name in CLASSIFIER_ROLES:
+        verify_classifier_container_candidate(
+            name, *workers[name], containers[name], worker_images[name])
+        need(classifier_image_hash(worker_images[name]) == new_sha,
+             "CLASSIFIER_JOINT_SWITCH_WORKER_SOURCE_DRIFT")
+    classifier_queue_preflight(*workers[WRITER])
+    # Recheck the immutable pin and original whole-Compose render after the
+    # worker/queue probes; this is still only a read-only pre-switch witness.
+    attest_classifier_snapshot_coordinator(stage, pin, old_sha, new_sha)
+    _attest_classifier_coordinator_compose_for_promotion(stage, pin)
+    return witness
+
+
+def switch_guarded_classifier_release(stage, run_id, expected, images, containers,
+                                      old_sha, new_sha, backup_sha):
+    """Promote only prepared exact-ID containers; preserve all rollback evidence.
+
+    The caller must have independently verified the existing release gate,
+    watchdog/concurrency fencing, and exact-head CI. This function is not yet
+    called by main() or the deployed workflow. Never replay B2B or restore PG.
+    """
+    witness, backup_names, candidate_names = _load_classifier_switch_witness(
+        stage, run_id, expected, images, containers,
+        old_sha, new_sha, backup_sha, schema=1)
+    core_id = witness["coordinator_id"]
 
     def core_ok():
         doc = inspect(CORE)

@@ -158,3 +158,57 @@ def test_changed_archive_blocks_before_lifecycle_actions(release):
     with pytest.raises(cutover.Blocked, match="SWITCH_ARCHIVE_DRIFT"):
         cutover.switch_guarded_classifier_release(*r.args)
     assert not r.events
+
+
+def joint_switch_args(release, monkeypatch):
+    stage, run_id, expected, images, containers, old, new, backup = release.args
+    expected = dict(expected)
+    images = dict(images)
+    expected[cutover.CORE] = ("f"*64, "sha256:"+"e"*64)
+    images[cutover.CORE] = "sha256:"+"d"*64
+    manifest = stage / ("rollback-"+run_id+".json")
+    witness = json.loads(manifest.read_text())
+    witness["schema"] = 2
+    witness["coordinator_pin"] = {
+        "schema": 1, "original_id": expected[cutover.CORE][0],
+        "original_image": expected[cutover.CORE][1],
+        "candidate_image": images[cutover.CORE],
+        "original_pin_sha256": "1"*64, "candidate_pin_sha256": "2"*64,
+    }
+    manifest.write_text(json.dumps(witness))
+    monkeypatch.setattr(cutover, "attest_classifier_snapshot_coordinator",
+                        lambda *a: release.events.append(("core-attest",)))
+    monkeypatch.setattr(cutover, "_attest_classifier_coordinator_compose_for_promotion",
+                        lambda *a: release.events.append(("compose-attest",)))
+    return (stage, run_id, expected, images, containers, old, new, backup), manifest
+
+
+def test_joint_switch_attests_schema_two_without_mutations(release, monkeypatch):
+    args, manifest = joint_switch_args(release, monkeypatch)
+    assert cutover.attest_guarded_classifier_three_service_switch(*args) == json.loads(
+        manifest.read_text())
+    assert release.events == [("core-attest",), ("compose-attest",),
+                              ("queue", True), ("core-attest",), ("compose-attest",)]
+    assert_originals_restored(release)
+    # The existing active-capable worker-only function must not accept schema 2.
+    with pytest.raises(cutover.Blocked, match="SWITCH_MANIFEST_DRIFT"):
+        cutover.switch_guarded_classifier_release(*release.args)
+
+
+@pytest.mark.parametrize("drift", ["core_id", "candidate_image", "archive", "duplicate"])
+def test_joint_switch_blocks_drift_before_any_probes(release, monkeypatch, drift):
+    args, manifest = joint_switch_args(release, monkeypatch)
+    witness = json.loads(manifest.read_text())
+    if drift == "core_id":
+        witness["coordinator_pin"]["original_id"] = "9"*64
+    elif drift == "candidate_image":
+        witness["coordinator_pin"]["candidate_image"] = "sha256:"+"8"*64
+    elif drift == "archive":
+        release.archive.write_bytes(b"PGDMPchanged")
+    manifest.write_text(json.dumps(witness))
+    if drift == "duplicate":
+        manifest.write_text(manifest.read_text().replace('"schema": 2',
+                            '"schema": 2, "schema": 2', 1))
+    with pytest.raises(cutover.Blocked):
+        cutover.attest_guarded_classifier_three_service_switch(*args)
+    assert not release.events

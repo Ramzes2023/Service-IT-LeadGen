@@ -109,3 +109,71 @@ def test_unknown_pin_format_refused_before_render(pin_case):
     with pytest.raises(cutover.Blocked, match="FORMAT_DRIFT"):
         cutover.prepare_classifier_coordinator_pin_witness(*args)
     assert events == []
+
+
+def test_exact_pin_transition_and_rollback_preserve_staged_witness(pin_case):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    stage = args[0]
+    candidate = (stage / "coordinator-pin-candidate.yml").read_bytes()
+    assert cutover.transition_classifier_coordinator_pin(
+        stage, witness, target="candidate") == args[2]
+    assert pin.read_bytes() == candidate
+    assert pin.stat().st_mode & 0o077 == 0
+    assert cutover.transition_classifier_coordinator_pin(
+        stage, witness, target="original") == args[1][1]
+    assert pin.read_bytes() == old_bytes
+    assert (stage / "coordinator-pin-original.yml").read_bytes() == old_bytes
+    assert (stage / "coordinator-pin-candidate.yml").read_bytes() == candidate
+    assert not list(pin.parent.glob(".b2b-pin-*"))
+
+
+def test_pin_transition_rejects_repeated_promotion(pin_case):
+    args, pin, _, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    previous = pin.read_bytes()
+    with pytest.raises(cutover.Blocked, match="TRANSITION_BYTES_DRIFT"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.read_bytes() == previous
+
+
+@pytest.mark.parametrize("filename", ["coordinator-pin-original.yml",
+                                     "coordinator-pin-candidate.yml"])
+def test_pin_transition_blocks_staged_drift(pin_case, filename):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    (args[0] / filename).write_bytes(b"unexpected")
+    with pytest.raises(cutover.Blocked, match="TRANSITION_FILE_UNTRUSTED"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.read_bytes() == old_bytes
+
+
+def test_pin_transition_blocks_live_symlink(pin_case):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    unrelated = pin.parent / "unrelated.yml"
+    unrelated.write_bytes(old_bytes)
+    unrelated.chmod(0o600)
+    pin.unlink()
+    pin.symlink_to(unrelated)
+    with pytest.raises(cutover.Blocked, match="TRANSITION_FILE_UNTRUSTED"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.is_symlink() and unrelated.read_bytes() == old_bytes
+
+
+def test_pin_transition_does_not_repeat_uncertain_replace(pin_case, monkeypatch):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    real_replace = cutover.os.replace
+    calls = []
+    def uncertain(source, destination):
+        calls.append(destination)
+        real_replace(source, destination)
+        raise OSError("uncertain")
+    monkeypatch.setattr(cutover.os, "replace", uncertain)
+    with pytest.raises(cutover.Blocked, match="TRANSITION_IO_UNCERTAIN"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert calls == [pin]
+    assert pin.read_bytes() != old_bytes
+    assert not list(pin.parent.glob(".b2b-pin-*"))

@@ -880,6 +880,100 @@ def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
             "candidate_pin_sha256": hashlib.sha256(next_data).hexdigest()}
 
 
+
+def transition_classifier_coordinator_pin(stage, witness, *, target):
+    """Inactive exact-byte pin promotion/rollback primitive.
+
+    Caller must hold the existing host activation lock and verify the full
+    schema-2 snapshot, Compose layout and all release gates first. This helper
+    never starts/recreates a container and is not an authorization to deploy.
+    A failed or uncertain return must be reconciled by inspecting the live pin;
+    never blindly repeat a transition.
+    """
+    import stat
+    import tempfile
+
+    need(target in ("candidate", "original")
+         and isinstance(witness, dict)
+         and set(witness) == {
+             "schema", "original_id", "original_image", "candidate_image",
+             "original_pin_sha256", "candidate_pin_sha256"
+         } and witness.get("schema") == 1
+         and all(isinstance(witness[k], str) for k in witness if k != "schema")
+         and re.fullmatch(r"[a-f0-9]{64}", witness["original_id"])
+         and witness["original_image"] != witness["candidate_image"]
+         and all(re.fullmatch(r"sha256:[a-f0-9]{64}", witness[k + "_image"])
+                 and re.fullmatch(r"[a-f0-9]{64}", witness[k + "_pin_sha256"])
+                 for k in ("original", "candidate")),
+         "CLASSIFIER_CORE_PIN_TRANSITION_INVALID")
+    stage = Path(stage)
+    root = Path.home() / "serviceit"
+    folder = root / "config"
+    live = folder / "native-five-minute-core-image.compose.yml"
+    for directory in (root, folder, stage):
+        need(directory.is_dir() and not directory.is_symlink()
+             and directory.stat().st_uid == os.geteuid()
+             and directory.stat().st_mode & 0o022 == 0,
+             "CLASSIFIER_CORE_PIN_TRANSITION_DIRECTORY_UNTRUSTED")
+    need(stage.stat().st_mode & 0o077 == 0,
+         "CLASSIFIER_CORE_PIN_TRANSITION_DIRECTORY_UNTRUSTED")
+    data = {}
+    for kind in ("original", "candidate"):
+        data[kind] = ('services:\n  coordinator:\n    image: "'
+                      + witness[kind + "_image"]
+                      + '"\n    pull_policy: never\n').encode("ascii")
+        need(hashlib.sha256(data[kind]).hexdigest()
+             == witness[kind + "_pin_sha256"],
+             "CLASSIFIER_CORE_PIN_TRANSITION_DIGEST_DRIFT")
+
+    def read_exact(path, kind):
+        need(path.is_file() and not path.is_symlink(),
+             "CLASSIFIER_CORE_PIN_TRANSITION_FILE_UNTRUSTED")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            need(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
+                 and meta.st_mode & 0o077 == 0
+                 and meta.st_size == len(data[kind]),
+                 "CLASSIFIER_CORE_PIN_TRANSITION_FILE_UNTRUSTED")
+            need(stream.read(len(data[kind]) + 1) == data[kind],
+                 "CLASSIFIER_CORE_PIN_TRANSITION_BYTES_DRIFT")
+
+    former = "original" if target == "candidate" else "candidate"
+    tmp = None
+    try:
+        for kind in ("original", "candidate"):
+            read_exact(stage / ("coordinator-pin-" + kind + ".yml"), kind)
+        read_exact(live, former)
+        # Same-directory temporary file ensures atomic replacement. Keep
+        # staged pins immutable for rollback, including on an uncertain error.
+        fd, tmp_name = tempfile.mkstemp(prefix=".b2b-pin-", dir=folder)
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data[target])
+            stream.flush()
+            os.fsync(stream.fileno())
+        read_exact(tmp, target)
+        for kind in ("original", "candidate"):
+            read_exact(stage / ("coordinator-pin-" + kind + ".yml"), kind)
+        read_exact(live, former)
+        os.replace(tmp, live)
+        tmp = None
+        dirfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+        read_exact(live, target)
+    except OSError:
+        raise Blocked("CLASSIFIER_CORE_PIN_TRANSITION_IO_UNCERTAIN") from None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return witness[target + "_image"]
+
+
 def attest_classifier_snapshot_coordinator(stage, witness, old_sha, new_sha):
     """Read-only revalidation of the immutable Compose pin witness.
 

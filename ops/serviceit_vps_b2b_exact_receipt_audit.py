@@ -46,6 +46,8 @@ TARGETS = (
     # Authenticated Dec 8 16:01/19:01 MSK digests; diagnostics only, no replay.
     4713993, 4713251, 4713869, 4713371,
     4714486, 4713959, 4714117, 4714196, 4714187,
+    # Dec 9 Gmail notices; diagnostic only, never replay.
+    4714624, 4712441, 4714521, 4714899, 4712842,
 )
 STATES = frozenset(("ABSENT", "PENDING", "POST_UNCERTAIN", "VERIFIED", "EXISTING",
                     "REVIEW", "RESERVED", "WRITE_INTENT", "NO_CHANGE", "CONFLICT",

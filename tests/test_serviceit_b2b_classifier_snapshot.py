@@ -112,6 +112,8 @@ def coordinator_snapshot(snapshot, tmp_path, monkeypatch):
     monkeypatch.setattr(cutover, "_verify_classifier_originals",
                         lambda *args: events.append("core-original"))
     monkeypatch.setattr(cutover, "classifier_image_id", lambda ref: ref)
+    monkeypatch.setattr(cutover, "_attest_classifier_coordinator_compose_for_promotion",
+                        lambda *args: events.append("compose"))
     witness = {"schema": 1, "original_id": "f"*64,
                "original_image": original_image, "candidate_image": candidate_image,
                "original_pin_sha256": hashlib.sha256(old).hexdigest(),
@@ -127,6 +129,7 @@ def test_joint_snapshot_binds_core_pin_and_images(coordinator_snapshot):
     assert witness["coordinator_pin"] == pin
     assert witness["pg_archive_sha256"] == hashlib.sha256(b"PGDMP").hexdigest()
     assert events.count("core-original") == 2
+    assert events.count("compose") == 2
     # The old switch must fail before any Docker operation.
     with pytest.raises(cutover.Blocked, match="SWITCH_MANIFEST_DRIFT"):
         cutover.switch_guarded_classifier_release(*args)
@@ -159,3 +162,97 @@ def test_joint_snapshot_rejects_live_pin_drift_after_archive(coordinator_snapsho
         cutover.snapshot_classifier_release(*args, coordinator_witness=pin)
     assert list(args[0].glob("*.dump"))
     assert not list(args[0].glob("rollback-*.json"))
+
+
+def test_joint_snapshot_blocks_compose_drift_after_archive(coordinator_snapshot, monkeypatch):
+    args, events, pin, _ = coordinator_snapshot
+    def compose(*unused):
+        if events.count("compose"):
+            raise cutover.Blocked("COMPOSE_ORIGINAL_DRIFT")
+        events.append("compose")
+    monkeypatch.setattr(cutover, "_attest_classifier_coordinator_compose_for_promotion",
+                        compose)
+    with pytest.raises(cutover.Blocked, match="COMPOSE_ORIGINAL_DRIFT"):
+        cutover.snapshot_classifier_release(*args, coordinator_witness=pin)
+    assert list(args[0].glob("*.dump"))
+    assert not list(args[0].glob("rollback-*.json"))
+
+
+@pytest.mark.parametrize("failure", [None, "pin", "duplicate", "snapshot"])
+def test_joint_prepare_is_inactive_and_orders_all_gates(tmp_path, monkeypatch, failure):
+    roles = (cutover.RECEIVER, cutover.WRITER, cutover.CORE)
+    expected = {name: (str(i)*64, "sha256:"+str(i+3)*64)
+                for i, name in enumerate(roles, 1)}
+    images = {name: "sha256:"+str(i+6)*64 for i, name in enumerate(roles, 1)}
+    old, new, backup = "a"*64, "b"*64, "c"*64
+    pin = {"schema": 1}
+    calls = []
+    manifest = tmp_path / "rollback-1234567.json"
+
+    def verify(e, digest, role_map):
+        assert e == expected and digest == old and set(role_map) == set(roles)
+        calls.append("original")
+
+    def queue(*args):
+        assert args == expected[cutover.WRITER]
+        calls.append("queue")
+
+    def build(stage, run_id, e, old_sha, new_sha):
+        assert (stage, run_id, e, old_sha, new_sha) == (tmp_path, "1234567", expected, old, new)
+        calls.append("build")
+        return images
+
+    def probe(*args):
+        assert args == (*expected[cutover.WRITER], images[cutover.WRITER])
+        calls.append("probe")
+
+    def witness(*args):
+        assert args == (tmp_path, expected[cutover.CORE], images[cutover.CORE], old, new)
+        calls.append("pin")
+        if failure == "pin":
+            raise cutover.Blocked("PIN_FAILED")
+        return pin
+
+    def create(name, run_id, cid, iid, candidate):
+        assert run_id == "1234567" and (cid, iid) == expected[name]
+        assert candidate == images[name] and name != cutover.CORE
+        calls.append(name)
+        return ("d" if name == cutover.RECEIVER or failure == "duplicate" else "e")*64
+
+    def snapshot(stage, run_id, workers, worker_images, containers,
+                 old_sha, new_sha, backup_sha, *, coordinator_witness):
+        assert (stage, run_id, old_sha, new_sha, backup_sha) == (tmp_path, "1234567", old, new, backup)
+        assert workers == {name: expected[name] for name in roles[:2]}
+        assert worker_images == {name: images[name] for name in roles[:2]}
+        assert containers == {roles[0]: "d"*64, roles[1]: "e"*64}
+        assert coordinator_witness is pin
+        calls.append("snapshot")
+        if failure == "snapshot":
+            raise cutover.Blocked("SNAPSHOT_FAILED")
+        return manifest
+
+    for name, func in (
+        ("_verify_classifier_originals", verify),
+        ("classifier_queue_preflight", queue),
+        ("prepare_classifier_three_service_candidates", build),
+        ("candidate_source_probe", probe),
+        ("prepare_classifier_coordinator_pin_witness", witness),
+        ("create_classifier_container_candidate", create),
+        ("snapshot_classifier_release", snapshot),
+    ):
+        monkeypatch.setattr(cutover, name, func)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected direct Docker, pin promotion or live switch")
+
+    for name in ("run", "transition_classifier_coordinator_pin", "switch_guarded_classifier_release"):
+        monkeypatch.setattr(cutover, name, unexpected)
+    args = (tmp_path, "1234567", expected, old, new, backup)
+    if failure:
+        with pytest.raises(cutover.Blocked):
+            cutover.prepare_guarded_classifier_three_service_release(*args)
+    else:
+        assert cutover.prepare_guarded_classifier_three_service_release(*args) == (
+            images, {roles[0]: "d"*64, roles[1]: "e"*64}, manifest)
+    sequence = ["original", "queue", "build", "probe", "pin", *roles[:2], "snapshot"]
+    assert calls == sequence[:{"pin": 5, "duplicate": 7, "snapshot": 8, None: 8}[failure]]

@@ -1125,6 +1125,8 @@ def snapshot_classifier_release(stage, run_id, expected, images, containers,
                 stage, coordinator_witness, old_sha, new_sha)
             need(coordinator_witness["original_id"] == core_id,
                  "CLASSIFIER_SNAPSHOT_CORE_WITNESS_ID_DRIFT")
+            _attest_classifier_coordinator_compose_for_promotion(
+                stage, coordinator_witness)
         verify_classifier_originals(expected, old_sha)
         for name in CLASSIFIER_ROLES:
             verify_classifier_container_candidate(
@@ -1185,6 +1187,43 @@ def snapshot_classifier_release(stage, run_id, expected, images, containers,
             os.close(directory)
     return manifest
 
+
+
+def prepare_guarded_classifier_three_service_release(
+        stage, run_id, expected, old_sha, new_sha, backup_sha):
+    """Inactive joint preparation: build, stage, attest and snapshot all roles.
+
+    Caller must hold the existing activation lock and pass independent
+    exact-head/audit gates. No live pin replacement, container start/stop,
+    or CRM write is permitted here. The schema-2 manifest is deliberately
+    incompatible with the existing two-worker switch.
+    """
+    roles = {**CLASSIFIER_ROLES, CORE: "coordinator"}
+    need(set(expected) == set(roles), "CLASSIFIER_JOINT_PREP_ROLES_INVALID")
+    _verify_classifier_originals(expected, old_sha, roles)
+    classifier_queue_preflight(*expected[WRITER])
+    images = prepare_classifier_three_service_candidates(
+        stage, run_id, expected, old_sha, new_sha)
+    need(set(images) == set(roles), "CLASSIFIER_JOINT_PREP_IMAGES_INVALID")
+    candidate_source_probe(*expected[WRITER], images[WRITER])
+    pin = prepare_classifier_coordinator_pin_witness(
+        stage, expected[CORE], images[CORE], old_sha, new_sha)
+    workers = {name: expected[name] for name in CLASSIFIER_ROLES}
+    worker_images = {name: images[name] for name in CLASSIFIER_ROLES}
+    containers = {
+        name: create_classifier_container_candidate(
+            name, run_id, *workers[name], worker_images[name])
+        for name in (RECEIVER, WRITER)
+    }
+    need(len({*(value[0] for value in expected.values()),
+              *containers.values()}) == 5,
+         "CLASSIFIER_JOINT_PREP_DUPLICATE_ID")
+    # The snapshot repeats the exact worker, queue and whole Compose gates
+    # before and after the archive, and persists the schema-2 witness.
+    manifest = snapshot_classifier_release(
+        stage, run_id, workers, worker_images, containers,
+        old_sha, new_sha, backup_sha, coordinator_witness=pin)
+    return images, containers, manifest
 
 
 def switch_guarded_classifier_release(stage, run_id, expected, images, containers,

@@ -64,6 +64,10 @@ def pin_case(tmp_path, monkeypatch):
             data["services"]["neighbor"]["image"] = "unexpected"
         if candidate and drift.get("top_level"):
             data["networks"]["default"]["name"] = "unexpected"
+        if drift.get("shared_neighbor"):
+            data["services"]["neighbor"]["image"] = "unexpected"
+        if drift.get("shared_top_level"):
+            data["networks"]["default"]["name"] = "unexpected"
         if candidate and drift.get("pin"):
             pin.write_bytes(b"changed")
         events.append("trial" if candidate else "render")
@@ -177,3 +181,35 @@ def test_pin_transition_does_not_repeat_uncertain_replace(pin_case, monkeypatch)
     assert calls == [pin]
     assert pin.read_bytes() != old_bytes
     assert not list(pin.parent.glob(".b2b-pin-*"))
+
+
+@pytest.mark.parametrize("kind", ["shared_neighbor", "shared_top_level"])
+def test_promotion_refuses_shared_compose_drift_after_preparation(pin_case, kind):
+    args, pin, old_bytes, _, drift = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    drift[kind] = True
+    with pytest.raises(cutover.Blocked, match="COMPOSE_ORIGINAL_DRIFT"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.read_bytes() == old_bytes
+    assert not list(pin.parent.glob(".b2b-pin-*"))
+
+
+def test_promotion_refuses_candidate_render_drift_after_preparation(pin_case):
+    args, pin, old_bytes, _, drift = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    drift["neighbor"] = True
+    with pytest.raises(cutover.Blocked, match="COMPOSE_CANDIDATE_DRIFT"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.read_bytes() == old_bytes
+
+
+def test_promotion_refuses_missing_whole_project_witness(pin_case):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    digest = args[0] / "coordinator-compose-original.sha256"
+    assert digest.stat().st_mode & 0o077 == 0
+    assert len(digest.read_bytes()) == 65
+    digest.unlink()
+    with pytest.raises(cutover.Blocked, match="COMPOSE_WITNESS_UNTRUSTED"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.read_bytes() == old_bytes

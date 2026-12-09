@@ -766,27 +766,8 @@ def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha
 
 
 
-def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
-                                               old_sha, new_sha):
-    """Inactive preflight only: stage exact old/new Compose pins, never activate.
-
-    The native coordinator is Compose-managed (unlike the two B2B workers).
-    Preserve the existing immutable pin format and compare the entire rendered
-    configuration in memory. A successful witness is not a cutover gate.
-    The caller must hold the existing host activation lock when integrating
-    this helper into a future joint snapshot and switch.
-    """
-    stage = Path(stage)
-    need(stage.is_dir() and not stage.is_symlink()
-         and stage.stat().st_uid == os.geteuid()
-         and stage.stat().st_mode & 0o077 == 0
-         and isinstance(expected, tuple) and len(expected) == 2
-         and re.fullmatch(r"[a-f0-9]{64}", expected[0])
-         and all(re.fullmatch(r"sha256:[a-f0-9]{64}", v)
-                 for v in (expected[1], candidate_image))
-         and expected[1] != candidate_image
-         and all(re.fullmatch(r"[a-f0-9]{64}", v) for v in (old_sha, new_sha))
-         and old_sha != new_sha, "CLASSIFIER_CORE_PIN_INPUT_INVALID")
+def _classifier_coordinator_compose_context(expected):
+    """Resolve the live Compose project and render without logging configuration."""
     root = Path.home() / "serviceit"
     pin = root / "config/native-five-minute-core-image.compose.yml"
     envfile = root / "config/vps.env"
@@ -828,6 +809,79 @@ def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
              "CLASSIFIER_CORE_PIN_RENDER_INVALID")
         return result
 
+    return get_paths, render, pin
+
+
+def _classifier_compose_witness_digest(paths, rendered):
+    # This digest stays in the private staging directory; never log it or
+    # serialize the underlying rendered configuration, which may contain secrets.
+    payload = json.dumps({"paths": [str(p) for p in paths], "rendered": rendered},
+                         sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return (hashlib.sha256(payload.encode("ascii")).hexdigest() + "\n").encode("ascii")
+
+
+def _attest_classifier_coordinator_compose_for_promotion(stage, witness):
+    """Read-only recheck immediately before the exact pin promotion.
+
+    Compare against the original whole-project render as well as against the
+    staged candidate. Matching old/new renders alone cannot detect shared drift.
+    """
+    import stat
+    stage = Path(stage)
+    digest_path = stage / "coordinator-compose-original.sha256"
+    try:
+        fd = os.open(digest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            need(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
+                 and meta.st_mode & 0o077 == 0 and meta.st_nlink == 1
+                 and meta.st_size == 65,
+                 "CLASSIFIER_CORE_COMPOSE_WITNESS_UNTRUSTED")
+            digest = stream.read(66)
+    except OSError:
+        raise Blocked("CLASSIFIER_CORE_COMPOSE_WITNESS_UNTRUSTED") from None
+    need(re.fullmatch(rb"[a-f0-9]{64}\n", digest),
+         "CLASSIFIER_CORE_COMPOSE_WITNESS_UNTRUSTED")
+    expected = (witness["original_id"], witness["original_image"])
+    get_paths, render, pin = _classifier_coordinator_compose_context(expected)
+    paths = get_paths()
+    before = render(paths)
+    need(_classifier_compose_witness_digest(paths, before) == digest
+         and before["services"]["coordinator"].get("image") == expected[1]
+         and before["services"]["coordinator"].get("pull_policy") == "never",
+         "CLASSIFIER_CORE_COMPOSE_ORIGINAL_DRIFT")
+    trial_pin = stage / "coordinator-pin-candidate.yml"
+    trial = render([trial_pin if p == pin else p for p in paths])
+    before["services"]["coordinator"]["image"] = witness["candidate_image"]
+    need(trial == before, "CLASSIFIER_CORE_COMPOSE_CANDIDATE_DRIFT")
+    before["services"]["coordinator"]["image"] = expected[1]
+    need(get_paths() == paths and render(paths) == before,
+         "CLASSIFIER_CORE_COMPOSE_ORIGINAL_DRIFT")
+
+
+def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
+                                               old_sha, new_sha):
+    """Inactive preflight only: stage exact old/new Compose pins, never activate.
+
+    The native coordinator is Compose-managed (unlike the two B2B workers).
+    Preserve the existing immutable pin format and compare the entire rendered
+    configuration in memory. A successful witness is not a cutover gate.
+    The caller must hold the existing host activation lock when integrating
+    this helper into a future joint snapshot and switch.
+    """
+    stage = Path(stage)
+    need(stage.is_dir() and not stage.is_symlink()
+         and stage.stat().st_uid == os.geteuid()
+         and stage.stat().st_mode & 0o077 == 0
+         and isinstance(expected, tuple) and len(expected) == 2
+         and re.fullmatch(r"[a-f0-9]{64}", expected[0])
+         and all(re.fullmatch(r"sha256:[a-f0-9]{64}", v)
+                 for v in (expected[1], candidate_image))
+         and expected[1] != candidate_image
+         and all(re.fullmatch(r"[a-f0-9]{64}", v) for v in (old_sha, new_sha))
+         and old_sha != new_sha, "CLASSIFIER_CORE_PIN_INPUT_INVALID")
+    get_paths, render, pin = _classifier_coordinator_compose_context(expected)
+
     def pin_bytes(image):
         return ('services:\n  coordinator:\n    image: "' + image
                 + '"\n    pull_policy: never\n').encode("ascii")
@@ -868,6 +922,8 @@ def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
          and classifier_image_hash(candidate_image) == new_sha,
          "CLASSIFIER_CORE_PIN_CANDIDATE_DRIFT")
     stage_pin(original, old_data)
+    stage_pin(stage / "coordinator-compose-original.sha256",
+              _classifier_compose_witness_digest(paths, before))
     fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -955,6 +1011,8 @@ def transition_classifier_coordinator_pin(stage, witness, *, target):
             stream.flush()
             os.fsync(stream.fileno())
         read_exact(tmp, target)
+        if target == "candidate":
+            _attest_classifier_coordinator_compose_for_promotion(stage, witness)
         for kind in ("original", "candidate"):
             read_exact(stage / ("coordinator-pin-" + kind + ".yml"), kind)
         read_exact(live, former)

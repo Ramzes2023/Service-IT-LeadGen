@@ -54,10 +54,12 @@ def pin_case(tmp_path, monkeypatch):
         assert paths[0] == base and paths[-1] == override
         candidate = paths[1] != pin
         if candidate:
-            assert paths[1] == stage / "coordinator-pin-candidate.yml"
-            assert new in paths[1].read_text()
+            assert paths[1] in (stage / "coordinator-pin-candidate.yml",
+                                stage / "coordinator-pin-original.yml")
+        pin_bytes = paths[1].read_text()
+        assert (new in pin_bytes) != (old in pin_bytes)
         data = {"services": {
-            "coordinator": {"image": new if candidate else old, "pull_policy": "never"},
+            "coordinator": {"image": new if new in pin_bytes else old, "pull_policy": "never"},
             "neighbor": {"image": "unchanged"}},
             "networks": {"default": {"name": "unchanged"}}}
         if candidate and drift.get("neighbor"):
@@ -357,3 +359,62 @@ def test_fenced_promotion_refuses_untrusted_coordinator_before_pin_write(
     assert pin.read_bytes() == old_bytes
     assert not list(pin.parent.glob(".b2b-pin-*"))
 
+
+
+@pytest.mark.parametrize("drift", [None, "shared_neighbor", "shared_top_level",
+                                    "neighbor", "top_level", "running", "identity",
+                                    "late_restart"])
+def test_fenced_prestart_rollback_requires_exact_original_and_whole_compose(
+        pin_case, monkeypatch, drift):
+    args, pin, old_bytes, _, render_drift = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    old_inspect = cutover.inspect
+    count = 0
+
+    def stopped(name):
+        nonlocal count
+        count += 1
+        doc = old_inspect(name)
+        doc["State"] = {"Running": drift == "running" or
+                         (drift == "late_restart" and count > 3),
+                        "Status": "exited", "Restarting": False,
+                        "Paused": False, "Dead": False}
+        if drift == "identity":
+            doc["Id"] = "9" * 64
+        return doc
+
+    # Apply the candidate pin before simulating failure, with the original
+    # container still present. No actual container is started or recreated.
+    cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    candidate_bytes = pin.read_bytes()
+    monkeypatch.setattr(cutover, "inspect", stopped)
+    count = 2 if drift == "late_restart" else 0
+    if drift in {"shared_neighbor", "shared_top_level", "neighbor", "top_level"}:
+        render_drift[drift] = True
+    if drift is None:
+        assert cutover.transition_classifier_coordinator_pin(
+            args[0], witness, target="original", coordinator_stopped=True) == args[1][1]
+        assert pin.read_bytes() == old_bytes
+        assert cutover.reconcile_classifier_coordinator_pin(args[0], witness) == "original"
+    else:
+        with pytest.raises(cutover.Blocked):
+            cutover.transition_classifier_coordinator_pin(
+                args[0], witness, target="original", coordinator_stopped=True)
+        assert pin.read_bytes() == candidate_bytes
+    assert not list(pin.parent.glob(".b2b-pin-*"))
+
+
+@pytest.mark.parametrize("filename", ["live", "coordinator-pin-original.yml",
+                                      "coordinator-pin-candidate.yml"])
+def test_pin_transition_refuses_hardlinked_evidence(pin_case, filename):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    target = pin if filename == "live" else args[0] / filename
+    alias = target.parent / "unexpected-alias.yml"
+    cutover.os.link(target, alias)
+    previous = target.read_bytes()
+    with pytest.raises(cutover.Blocked, match="TRANSITION_FILE_UNTRUSTED"):
+        cutover.transition_classifier_coordinator_pin(args[0], witness, target="candidate")
+    assert pin.read_bytes() == old_bytes
+    assert alias.read_bytes() == previous
+    assert not list(pin.parent.glob(".b2b-pin-*"))

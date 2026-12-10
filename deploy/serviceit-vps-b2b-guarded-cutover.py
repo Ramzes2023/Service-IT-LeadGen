@@ -824,12 +824,16 @@ def _classifier_compose_witness_digest(paths, rendered):
     return (hashlib.sha256(payload.encode("ascii")).hexdigest() + "\n").encode("ascii")
 
 
-def _attest_classifier_coordinator_compose_for_promotion(stage, witness, *, running=True):
-    """Read-only recheck immediately before the exact pin promotion.
+def _attest_classifier_coordinator_compose_for_promotion(stage, witness, *, running=True,
+                                                        rollback=False):
+    """Read-only recheck of whole-project Compose before a pin transition.
 
-    Compare against the original whole-project render as well as against the
-    staged candidate. Matching old/new renders alone cannot detect shared drift.
+    A fenced pre-start rollback is allowed only while the exact original
+    coordinator is stopped and the live candidate pin is still applied.
+    Compare both renders with the original immutable whole-project digest.
     """
+    need(type(rollback) is bool and (not rollback or running is False),
+         "CLASSIFIER_CORE_COMPOSE_ROLLBACK_MODE_INVALID")
     import stat
     stage = Path(stage)
     digest_path = stage / "coordinator-compose-original.sha256"
@@ -850,6 +854,22 @@ def _attest_classifier_coordinator_compose_for_promotion(stage, witness, *, runn
     get_paths, render, pin = _classifier_coordinator_compose_context(expected, running=running)
     paths = get_paths()
     before = render(paths)
+    if rollback:
+        need(before["services"]["coordinator"].get("image") == witness["candidate_image"]
+             and before["services"]["coordinator"].get("pull_policy") == "never",
+             "CLASSIFIER_CORE_COMPOSE_ROLLBACK_LIVE_DRIFT")
+        # Normalize only the one permitted image change; everything else
+        # must still match the original whole-project witness.
+        before["services"]["coordinator"]["image"] = expected[1]
+        need(_classifier_compose_witness_digest(paths, before) == digest,
+             "CLASSIFIER_CORE_COMPOSE_ORIGINAL_DRIFT")
+        trial_pin = stage / "coordinator-pin-original.yml"
+        trial = render([trial_pin if p == pin else p for p in paths])
+        need(trial == before, "CLASSIFIER_CORE_COMPOSE_ROLLBACK_TRIAL_DRIFT")
+        before["services"]["coordinator"]["image"] = witness["candidate_image"]
+        need(get_paths() == paths and render(paths) == before,
+             "CLASSIFIER_CORE_COMPOSE_ROLLBACK_LIVE_DRIFT")
+        return
     need(_classifier_compose_witness_digest(paths, before) == digest
          and before["services"]["coordinator"].get("image") == expected[1]
          and before["services"]["coordinator"].get("pull_policy") == "never",
@@ -949,15 +969,15 @@ def transition_classifier_coordinator_pin(stage, witness, *, target, coordinator
     never starts/recreates a container and is not an authorization to deploy.
     A failed or uncertain return must be reconciled by inspecting the live pin;
     never blindly repeat a transition. A future joint switch may explicitly
-    require the exact original coordinator to be exited before promotion;
-    this is not proof of watchdog fencing, which remains a separate gate.
+    require the exact original coordinator to be exited before promotion or
+    pre-start rollback. The latter is not valid after replacing the original
+    container. Neither is proof of watchdog fencing, a separate gate.
     """
     import stat
     import tempfile
 
     need(target in ("candidate", "original")
          and type(coordinator_stopped) is bool
-         and (not coordinator_stopped or target == "candidate")
          and isinstance(witness, dict)
          and set(witness) == {
              "schema", "original_id", "original_image", "candidate_image",
@@ -997,7 +1017,7 @@ def transition_classifier_coordinator_pin(stage, witness, *, target, coordinator
         with os.fdopen(fd, "rb") as stream:
             meta = os.fstat(stream.fileno())
             need(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
-                 and meta.st_mode & 0o077 == 0
+                 and meta.st_mode & 0o077 == 0 and meta.st_nlink == 1
                  and meta.st_size == len(data[kind]),
                  "CLASSIFIER_CORE_PIN_TRANSITION_FILE_UNTRUSTED")
             need(stream.read(len(data[kind]) + 1) == data[kind],
@@ -1022,6 +1042,9 @@ def transition_classifier_coordinator_pin(stage, witness, *, target, coordinator
         if target == "candidate":
             _attest_classifier_coordinator_compose_for_promotion(
                 stage, witness, running=not coordinator_stopped)
+        elif coordinator_stopped:
+            _attest_classifier_coordinator_compose_for_promotion(
+                stage, witness, running=False, rollback=True)
         for kind in ("original", "candidate"):
             read_exact(stage / ("coordinator-pin-" + kind + ".yml"), kind)
         read_exact(live, former)

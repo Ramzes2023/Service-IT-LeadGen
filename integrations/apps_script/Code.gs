@@ -127,6 +127,89 @@ function listVendorMessageIds_() {
   return ids;
 }
 
+// Separate, OFF-by-default lane. Set the new timestamp only after verifying
+// the live project and its existing source receipts. Do not reset activation,
+// replay the old Spam backlog, change labels, or include Trash.
+function spamLaneStartMs_() {
+  const props = scriptProperties_();
+  const start = Number(props.getProperty("SERVICEIT_B2B_SPAM_START_MS") || 0);
+  const activation = Number(props.getProperty("SERVICEIT_VPS_B2B_ACTIVATION_MS") || 0);
+  return Number.isSafeInteger(start) && Number.isSafeInteger(activation) &&
+    activation > 0 && start >= activation && start <= Date.now() ? start : 0;
+}
+
+function listVendorSpamMessageIds_() {
+  const start = spamLaneStartMs_();
+  if (!start) return [];
+  const ids = [], seen = {};
+  let pageToken = null;
+  for (let page = 0; page < SERVICEIT_CONFIG.maxPages; page++) {
+    const options = {
+      q: "from:marketplace@b2b-center.ru in:spam -in:trash after:" +
+        String(Math.floor(start / 1000) - 1),
+      labelIds: ["SPAM"],
+      maxResults: SERVICEIT_CONFIG.pageSize,
+      includeSpamTrash: true
+    };
+    if (pageToken) options.pageToken = pageToken;
+    const response = Gmail.Users.Messages.list("me", options);
+    const messages = response && Array.isArray(response.messages) ?
+      response.messages : [];
+    messages.forEach(function (message) {
+      const id = message && message.id;
+      if (typeof id !== "string" || !/^[a-f0-9]{16,24}$/i.test(id)) {
+        throw new Error("SERVICEIT_GMAIL_MESSAGE_ID_INVALID");
+      }
+      if (!seen[id]) {
+        seen[id] = true;
+        ids.push(id);
+      }
+    });
+    pageToken = response && response.nextPageToken ?
+      String(response.nextPageToken) : null;
+    if (!pageToken) return ids;
+  }
+  throw new Error("SERVICEIT_GMAIL_SPAM_BACKLOG_OVER_1000_REVIEW");
+}
+
+function gmailLabels_(message) {
+  return message && Array.isArray(message.labelIds) ? message.labelIds : [];
+}
+
+// Never broaden the trust boundary just by including Spam in the Gmail query.
+// Unlike the ordinary parser's flattened header map, reject ambiguous duplicate
+// From / Authentication-Results headers before inspecting their contents.
+function assertSpamVendorAuthentication_(message) {
+  const list = message && message.payload && Array.isArray(message.payload.headers) ?
+    message.payload.headers : [];
+  function values(name) {
+    return list.filter(function (h) {
+      return h && typeof h.name === "string" &&
+        h.name.toLowerCase() === name;
+    }).map(function (h) { return String(h.value || "").trim(); });
+  }
+  const from = values("from"), auth = values("authentication-results");
+  if (from.length !== 1 || auth.length !== 1 ||
+      !/^(?:[^<>\r\n]*<marketplace@b2b-center\.ru>|marketplace@b2b-center\.ru)$/i.test(from[0]) ||
+      !/^mx\.google\.com\s*;/i.test(auth[0])) {
+    throw new Error("SERVICEIT_SPAM_AUTH_AMBIGUOUS");
+  }
+  const parts = auth[0].split(";").slice(1).map(function (p) { return p.trim(); });
+  function alignedPass(method, domain) {
+    const results = parts.filter(function (p) {
+      return new RegExp("^" + method + "=", "i").test(p);
+    });
+    return results.length === 1 &&
+      new RegExp("^" + method + "=pass(?:\\s|$)", "i").test(results[0]) &&
+      domain.test(results[0]);
+  }
+  if (!alignedPass("dkim", /(?:^|\s)header\.i=@b2b-center\.ru(?:\s|$)/i) ||
+      !alignedPass("dmarc", /(?:^|\s)header\.from=b2b-center\.ru(?:\s|$)/i) ||
+      !alignedPass("spf", /(?:^|\s)smtp\.mailfrom=(?:[a-z0-9._%+-]+@)?b2b-center\.ru(?:\s|$)/i)) {
+    throw new Error("SERVICEIT_SPAM_AUTH_NOT_VERIFIED");
+  }
+}
+
 function decodePart_(data) {
   if (typeof data !== "string" || !data) return "";
   const bytes = Utilities.base64DecodeWebSafe(data);
@@ -417,6 +500,9 @@ function classifyServices_(title) {
 }
 
 function parseEmailMessage_(message, messageId) {
+  if (gmailLabels_(message).indexOf("SPAM") >= 0) {
+    assertSpamVendorAuthentication_(message);
+  }
   const headers = messageHeaders_(message);
   const from = String(headers.from || "");
   const senderMatch = from.match(/<?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>?/i);
@@ -541,7 +627,7 @@ function dispatchNotice_(notice, dispatchId) {
   return dispatchId;
 }
 
-function processMessage_(messageId, remainingDispatchBudget) {
+function processMessage_(messageId, remainingDispatchBudget, requireSpam) {
   const props = scriptProperties_();
   const emailKey = "SERVICEIT_EMAIL_" + messageId;
   const current = props.getProperty(emailKey) || "";
@@ -550,6 +636,20 @@ function processMessage_(messageId, remainingDispatchBudget) {
   const message = Gmail.Users.Messages.get("me", messageId, {format: "full"});
   if (!message || message.id !== messageId) {
     throw new Error("SERVICEIT_GMAIL_READBACK_ID_MISMATCH");
+  }
+  const labels = gmailLabels_(message);
+  const isSpam = labels.indexOf("SPAM") >= 0;
+  // Recheck the actual fetched message: Gmail labels may change between list
+  // and get. No marker or POST for Trash, a moved Spam result, or old Spam.
+  if (labels.indexOf("TRASH") >= 0 || (requireSpam && !isSpam)) {
+    return {sent: 0, skipped: 1};
+  }
+  if (isSpam) {
+    const start = spamLaneStartMs_();
+    const received = Number(message.internalDate || 0);
+    if (!start || !Number.isSafeInteger(received) || received <= start) {
+      return {sent: 0, skipped: 1};
+    }
   }
   const parsed = parseEmailMessage_(message, messageId);
   const cutoverMs = Math.max(Number(privateConfig_().cutoverMs),
@@ -628,6 +728,9 @@ function recoverPostCutoverMissedV5_(ids) {
     try {
       const message = Gmail.Users.Messages.get("me", id, {format: "full"});
       if (!message || message.id !== id) continue;
+      const labels = gmailLabels_(message);
+      // The classifier recovery is not a Spam/Trash backlog replay.
+      if (labels.indexOf("SPAM") >= 0 || labels.indexOf("TRASH") >= 0) continue;
       const parsed = parseEmailMessage_(message, id);
       if (parsed.internalDate <= activation) {
         props.setProperty(probeKey, "BEFORE_CUTOVER");
@@ -663,8 +766,14 @@ function pollAndDispatchB2B() {
   if (!lock.tryLock(25000)) return {status: "LOCK_BUSY"};
   try {
     assertMailbox_();
-    const ids = listVendorMessageIds_().reverse();
-    const recovered = recoverPostCutoverMissedV5_(ids);
+    const normalIds = listVendorMessageIds_().reverse();
+    const normalSet = new Set(normalIds);
+    const spamIds = listVendorSpamMessageIds_().reverse().filter(function (id) {
+      return !normalSet.has(id);
+    });
+    const spamSet = new Set(spamIds);
+    const ids = normalIds.concat(spamIds);
+    const recovered = recoverPostCutoverMissedV5_(normalIds);
     const pending = [];
     for (const id of ids) {
       const state = props.getProperty("SERVICEIT_EMAIL_" + id) || "";
@@ -678,7 +787,7 @@ function pollAndDispatchB2B() {
     for (const id of pending) {
       if (budget <= 0) break;
       try {
-        const result = processMessage_(id, budget);
+        const result = processMessage_(id, budget, spamSet.has(id));
         messages++;
         dispatched += result.sent;
         skipped += result.skipped;
@@ -694,6 +803,7 @@ function pollAndDispatchB2B() {
       status: "SERVICEIT_B2B_POLL_OK",
       last_poll_utc: new Date().toISOString(),
       vendor_messages_visible: ids.length,
+      spam_messages_visible: spamIds.length,
       pending_emails_scanned: pending.length,
       messages: messages,
       dispatched: dispatched,
@@ -793,7 +903,7 @@ function serviceITB2BDeliveryStatusReadOnly() {
   let lastResult = {};
   try {
     const parsed = JSON.parse(last);
-    ["status","last_poll_utc","vendor_messages_visible",
+    ["status","last_poll_utc","vendor_messages_visible","spam_messages_visible",
      "pending_emails_scanned","messages","dispatched","review_required",
      "uncertain_dispatches","pending_tenders_deferred",
      "recovered_missed_messages","missed_messages_rechecked"].forEach(function (key) {
@@ -807,6 +917,7 @@ function serviceITB2BDeliveryStatusReadOnly() {
     automation_enabled: props.getProperty("SERVICEIT_AUTOMATION_ENABLED") === "YES",
     vps_direct_enabled: props.getProperty("SERVICEIT_VPS_B2B_DIRECT_ENABLED") === "YES",
     trigger_count: triggerCount,
+    spam_lane_enabled: spamLaneStartMs_() > 0,
     messages_sampled: ids.length,
     states: states,
     last_result: lastResult,

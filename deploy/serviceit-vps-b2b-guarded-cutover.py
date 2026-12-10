@@ -825,15 +825,23 @@ def _classifier_compose_witness_digest(paths, rendered):
 
 
 def _attest_classifier_coordinator_compose_for_promotion(stage, witness, *, running=True,
-                                                        rollback=False):
+                                                        rollback=False,
+                                                        active_candidate_id=None):
     """Read-only recheck of whole-project Compose before a pin transition.
 
     A fenced pre-start rollback is allowed only while the exact original
     coordinator is stopped and the live candidate pin is still applied.
     Compare both renders with the original immutable whole-project digest.
+    A separate read-only post-start mode binds the new exact container ID.
     """
     need(type(rollback) is bool and (not rollback or running is False),
          "CLASSIFIER_CORE_COMPOSE_ROLLBACK_MODE_INVALID")
+    need(active_candidate_id is None or
+         (running is True and rollback is False
+          and isinstance(active_candidate_id, str)
+          and re.fullmatch(r"[a-f0-9]{64}", active_candidate_id)
+          and active_candidate_id != witness["original_id"]),
+         "CLASSIFIER_CORE_COMPOSE_ACTIVE_ID_INVALID")
     import stat
     stage = Path(stage)
     digest_path = stage / "coordinator-compose-original.sha256"
@@ -850,17 +858,19 @@ def _attest_classifier_coordinator_compose_for_promotion(stage, witness, *, runn
         raise Blocked("CLASSIFIER_CORE_COMPOSE_WITNESS_UNTRUSTED") from None
     need(re.fullmatch(rb"[a-f0-9]{64}\n", digest),
          "CLASSIFIER_CORE_COMPOSE_WITNESS_UNTRUSTED")
-    expected = (witness["original_id"], witness["original_image"])
+    expected = ((witness["original_id"], witness["original_image"])
+                if active_candidate_id is None
+                else (active_candidate_id, witness["candidate_image"]))
     get_paths, render, pin = _classifier_coordinator_compose_context(expected, running=running)
     paths = get_paths()
     before = render(paths)
-    if rollback:
+    if rollback or active_candidate_id is not None:
         need(before["services"]["coordinator"].get("image") == witness["candidate_image"]
              and before["services"]["coordinator"].get("pull_policy") == "never",
              "CLASSIFIER_CORE_COMPOSE_ROLLBACK_LIVE_DRIFT")
         # Normalize only the one permitted image change; everything else
         # must still match the original whole-project witness.
-        before["services"]["coordinator"]["image"] = expected[1]
+        before["services"]["coordinator"]["image"] = witness["original_image"]
         need(_classifier_compose_witness_digest(paths, before) == digest,
              "CLASSIFIER_CORE_COMPOSE_ORIGINAL_DRIFT")
         trial_pin = stage / "coordinator-pin-original.yml"
@@ -1137,6 +1147,45 @@ def reconcile_classifier_coordinator_pin(stage, witness):
         return matches[0]
     except OSError:
         raise Blocked("CLASSIFIER_CORE_PIN_RECONCILE_IO_UNCERTAIN") from None
+
+
+def attest_classifier_started_coordinator(stage, witness, candidate_id, new_sha):
+    """Inactive read-only post-start gate, not a cutover or rollback operation.
+
+    The caller must bind candidate_id to a separately verified creation result,
+    hold the shared lock and independently fence other lifecycle operations.
+    Never infer a successful creation from a name or retry an uncertain create.
+    """
+    need(isinstance(candidate_id, str) and re.fullmatch(r"[a-f0-9]{64}", candidate_id)
+         and isinstance(new_sha, str) and re.fullmatch(r"[a-f0-9]{64}", new_sha),
+         "CLASSIFIER_CORE_STARTED_INPUT_INVALID")
+    need(reconcile_classifier_coordinator_pin(stage, witness) == "candidate",
+         "CLASSIFIER_CORE_STARTED_PIN_NOT_CANDIDATE")
+    need(candidate_id != witness["original_id"],
+         "CLASSIFIER_CORE_STARTED_ORIGINAL_ID")
+    image = witness["candidate_image"]
+
+    def running_source():
+        doc = inspect(CORE)
+        state = doc.get("State", {})
+        need(doc.get("Id") == candidate_id and doc.get("Image") == image
+             and state.get("Status") == "running"
+             and state.get("Running") is True
+             and all(state.get(key) is False for key in ("Restarting", "Paused", "Dead")),
+             "CLASSIFIER_CORE_STARTED_IDENTITY_DRIFT")
+        need(classifier_image_id(image) == image and classifier_image_hash(image) == new_sha,
+             "CLASSIFIER_CORE_STARTED_IMAGE_DRIFT")
+        actual = run(["docker", "exec", candidate_id, "python", "-B", "-c",
+                      CLASSIFIER_HASH_CODE], timeout=60).stdout.strip()
+        need(actual == new_sha, "CLASSIFIER_CORE_STARTED_SOURCE_DRIFT")
+
+    running_source()
+    _attest_classifier_coordinator_compose_for_promotion(
+        stage, witness, active_candidate_id=candidate_id)
+    need(reconcile_classifier_coordinator_pin(stage, witness) == "candidate",
+         "CLASSIFIER_CORE_STARTED_PIN_NOT_CANDIDATE")
+    running_source()
+    return candidate_id
 
 
 def attest_classifier_snapshot_coordinator(stage, witness, old_sha, new_sha):

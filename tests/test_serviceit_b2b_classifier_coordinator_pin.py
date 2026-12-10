@@ -418,3 +418,68 @@ def test_pin_transition_refuses_hardlinked_evidence(pin_case, filename):
     assert pin.read_bytes() == old_bytes
     assert alias.read_bytes() == previous
     assert not list(pin.parent.glob(".b2b-pin-*"))
+
+
+@pytest.fixture
+def started_core_case(pin_case, monkeypatch):
+    args, pin, _, events, drift = pin_case
+    stage, (old_id, _), new_image, _, new_sha = args
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    cutover.transition_classifier_coordinator_pin(stage, witness, target="candidate")
+    original = cutover.inspect(cutover.CORE)
+    candidate_id = "4"*64
+    doc = dict(original, Id=candidate_id, Image=new_image,
+               State={"Status": "running", "Running": True, "Restarting": False,
+                      "Paused": False, "Dead": False})
+    monkeypatch.setattr(cutover, "inspect", lambda name: doc)
+    render = cutover.run
+    source = {"hash": new_sha}
+
+    def read_only(argv, **kwargs):
+        if argv[:2] == ["docker", "exec"]:
+            assert argv[2:] == [candidate_id, "python", "-B", "-c",
+                                cutover.CLASSIFIER_HASH_CODE]
+            events.append("source")
+            return SimpleNamespace(stdout=source["hash"])
+        return render(argv)
+
+    monkeypatch.setattr(cutover, "run", read_only)
+    return stage, witness, candidate_id, new_sha, pin, doc, drift, source, events
+
+
+def test_started_core_attests_exact_running_source_and_whole_compose(started_core_case):
+    stage, witness, ident, sha, pin, _, _, _, events = started_core_case
+    before = pin.read_bytes()
+    assert cutover.attest_classifier_started_coordinator(stage, witness, ident, sha) == ident
+    assert pin.read_bytes() == before
+    assert events.count("source") == 2
+
+
+@pytest.mark.parametrize("kind", ["wrong_id", "wrong_image", "restarting", "paused", "dead",
+                                  "stopped", "wrong_source", "neighbor", "top_level",
+                                  "original_pin", "unknown_pin"])
+def test_started_core_refuses_unverified_candidate(started_core_case, kind):
+    stage, witness, ident, sha, pin, doc, drift, source, _ = started_core_case
+    if kind == "wrong_id":
+        doc["Id"] = "5"*64
+    elif kind == "wrong_image":
+        doc["Image"] = witness["original_image"]
+    elif kind in ("restarting", "paused", "dead"):
+        doc["State"][kind.capitalize()] = True
+    elif kind == "stopped":
+        doc["State"]["Running"] = False
+        doc["State"]["Status"] = "exited"
+    elif kind == "wrong_source":
+        source["hash"] = "c"*64
+    elif kind == "neighbor":
+        drift["shared_neighbor"] = True
+    elif kind == "top_level":
+        drift["shared_top_level"] = True
+    elif kind == "original_pin":
+        pin.write_bytes((stage / "coordinator-pin-original.yml").read_bytes())
+    else:
+        pin.write_bytes(b"x" * len(pin.read_bytes()))
+    before = pin.read_bytes()
+    with pytest.raises(cutover.Blocked):
+        cutover.attest_classifier_started_coordinator(stage, witness, ident, sha)
+    assert pin.read_bytes() == before

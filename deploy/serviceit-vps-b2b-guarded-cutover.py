@@ -766,8 +766,9 @@ def prepare_guarded_classifier_release(stage, run_id, expected, old_sha, new_sha
 
 
 
-def _classifier_coordinator_compose_context(expected):
-    """Resolve the live Compose project and render without logging configuration."""
+def _classifier_coordinator_compose_context(expected, *, running=True):
+    """Resolve the exact Compose project, including an explicitly fenced original."""
+    need(type(running) is bool, "CLASSIFIER_CORE_PIN_RUNNING_MODE_INVALID")
     root = Path.home() / "serviceit"
     pin = root / "config/native-five-minute-core-image.compose.yml"
     envfile = root / "config/vps.env"
@@ -780,8 +781,11 @@ def _classifier_coordinator_compose_context(expected):
     def get_paths():
         live = inspect(CORE)
         labels = live.get("Config", {}).get("Labels", {})
+        state = live.get("State", {})
         need(live.get("Id") == expected[0] and live.get("Image") == expected[1]
-             and live.get("State", {}).get("Running") is True
+             and state.get("Running") is running
+             and (running or (state.get("Status") == "exited"
+                  and all(state.get(key) is False for key in ("Restarting", "Paused", "Dead"))))
              and isinstance(labels, dict)
              and labels.get("com.docker.compose.project") == "serviceit-leadgen-vps"
              and labels.get("com.docker.compose.service") == "coordinator",
@@ -820,7 +824,7 @@ def _classifier_compose_witness_digest(paths, rendered):
     return (hashlib.sha256(payload.encode("ascii")).hexdigest() + "\n").encode("ascii")
 
 
-def _attest_classifier_coordinator_compose_for_promotion(stage, witness):
+def _attest_classifier_coordinator_compose_for_promotion(stage, witness, *, running=True):
     """Read-only recheck immediately before the exact pin promotion.
 
     Compare against the original whole-project render as well as against the
@@ -843,7 +847,7 @@ def _attest_classifier_coordinator_compose_for_promotion(stage, witness):
     need(re.fullmatch(rb"[a-f0-9]{64}\n", digest),
          "CLASSIFIER_CORE_COMPOSE_WITNESS_UNTRUSTED")
     expected = (witness["original_id"], witness["original_image"])
-    get_paths, render, pin = _classifier_coordinator_compose_context(expected)
+    get_paths, render, pin = _classifier_coordinator_compose_context(expected, running=running)
     paths = get_paths()
     before = render(paths)
     need(_classifier_compose_witness_digest(paths, before) == digest
@@ -937,19 +941,23 @@ def prepare_classifier_coordinator_pin_witness(stage, expected, candidate_image,
 
 
 
-def transition_classifier_coordinator_pin(stage, witness, *, target):
+def transition_classifier_coordinator_pin(stage, witness, *, target, coordinator_stopped=False):
     """Inactive exact-byte pin promotion/rollback primitive.
 
     Caller must hold the existing host activation lock and verify the full
     schema-2 snapshot, Compose layout and all release gates first. This helper
     never starts/recreates a container and is not an authorization to deploy.
     A failed or uncertain return must be reconciled by inspecting the live pin;
-    never blindly repeat a transition.
+    never blindly repeat a transition. A future joint switch may explicitly
+    require the exact original coordinator to be exited before promotion;
+    this is not proof of watchdog fencing, which remains a separate gate.
     """
     import stat
     import tempfile
 
     need(target in ("candidate", "original")
+         and type(coordinator_stopped) is bool
+         and (not coordinator_stopped or target == "candidate")
          and isinstance(witness, dict)
          and set(witness) == {
              "schema", "original_id", "original_image", "candidate_image",
@@ -1012,7 +1020,8 @@ def transition_classifier_coordinator_pin(stage, witness, *, target):
             os.fsync(stream.fileno())
         read_exact(tmp, target)
         if target == "candidate":
-            _attest_classifier_coordinator_compose_for_promotion(stage, witness)
+            _attest_classifier_coordinator_compose_for_promotion(
+                stage, witness, running=not coordinator_stopped)
         for kind in ("original", "candidate"):
             read_exact(stage / ("coordinator-pin-" + kind + ".yml"), kind)
         read_exact(live, former)

@@ -298,3 +298,62 @@ def test_reconcile_refuses_live_symlink(pin_case):
     with pytest.raises(cutover.Blocked, match="RECONCILE_IO_UNCERTAIN"):
         cutover.reconcile_classifier_coordinator_pin(args[0], witness)
     assert pin.is_symlink() and alias.read_bytes() == old_bytes
+
+
+def test_promotion_accepts_explicitly_fenced_exact_original(pin_case, monkeypatch):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    old_inspect = cutover.inspect
+
+    def stopped(name):
+        doc = old_inspect(name)
+        doc["State"] = {"Running": False, "Status": "exited",
+                        "Restarting": False, "Paused": False, "Dead": False}
+        return doc
+
+    monkeypatch.setattr(cutover, "inspect", stopped)
+    assert cutover.transition_classifier_coordinator_pin(
+        args[0], witness, target="candidate", coordinator_stopped=True) == args[2]
+    assert pin.read_bytes() != old_bytes
+    assert cutover.reconcile_classifier_coordinator_pin(args[0], witness) == "candidate"
+
+
+@pytest.mark.parametrize("drift", ["running", "restarting", "paused", "dead",
+                                    "status", "missing", "identity", "late_restart"])
+def test_fenced_promotion_refuses_untrusted_coordinator_before_pin_write(
+        pin_case, monkeypatch, drift):
+    args, pin, old_bytes, _, _ = pin_case
+    witness = cutover.prepare_classifier_coordinator_pin_witness(*args)
+    old_inspect = cutover.inspect
+    count = 0
+
+    def stopped(name):
+        nonlocal count
+        count += 1
+        doc = old_inspect(name)
+        state = {"Running": False, "Status": "exited", "Restarting": False,
+                 "Paused": False, "Dead": False}
+        if drift == "running" or (drift == "late_restart" and count > 1):
+            state["Running"] = True
+        elif drift == "restarting":
+            state["Restarting"] = True
+        elif drift == "paused":
+            state["Paused"] = True
+        elif drift == "dead":
+            state["Dead"] = True
+        elif drift == "status":
+            state["Status"] = "created"
+        elif drift == "missing":
+            del state["Restarting"]
+        elif drift == "identity":
+            doc["Id"] = "9" * 64
+        doc["State"] = state
+        return doc
+
+    monkeypatch.setattr(cutover, "inspect", stopped)
+    with pytest.raises(cutover.Blocked, match="PIN_IDENTITY_DRIFT"):
+        cutover.transition_classifier_coordinator_pin(
+            args[0], witness, target="candidate", coordinator_stopped=True)
+    assert pin.read_bytes() == old_bytes
+    assert not list(pin.parent.glob(".b2b-pin-*"))
+

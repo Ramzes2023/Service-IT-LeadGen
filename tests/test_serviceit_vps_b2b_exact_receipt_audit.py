@@ -65,6 +65,7 @@ def test_output_is_sanitized(capsys):
         4718257, 4718248, 4718065, 4718233,
         4718085, 58080, 4717477,
         4718553, 4718270,
+        4716804, 4717192,
     } == set(TARGETS)
     assert len(TARGETS) == len(set(TARGETS))
 

@@ -43,7 +43,7 @@ function environment(options={}) {
     SERVICEIT_VPS_B2B_DIRECT_ENABLED:'YES',
     SERVICEIT_VPS_B2B_ACTIVATION_MS:String(CUTOVER+500)
   }, options.properties || {});
-  const calls = {list:0,get:0,rest:0,dispatch:[],logs:[],triggers:[]};
+  const calls = {list:0,spamList:0,get:0,rest:0,dispatch:[],logs:[],triggers:[]};
   let account = options.account || EMAIL;
   let currentMessage = options.message || message();
   let mailboxMessages = options.messages || null;
@@ -72,10 +72,24 @@ function environment(options={}) {
                 Buffer.from(m.payload?.body?.data||'', 'base64url').toString('utf8')
                   .includes(tid)).map(m=>({id:m.id}))};
             }
+            if (args.includeSpamTrash === true) {
+              assert.match(args.q,/^from:marketplace@b2b-center\.ru in:spam -in:trash after:\d+$/);
+              assert.strictEqual(args.labelIds.length,1);
+              assert.strictEqual(args.labelIds[0],'SPAM');
+              assert.strictEqual(args.maxResults,100);
+              calls.spamList++;
+              // Intentionally do not emulate after: precision: the production
+              // code must independently fence the actual internalDate.
+              return {messages:(mailboxMessages || [currentMessage]).filter(m=>
+                (m.labelIds||[]).includes('SPAM') &&
+                !(m.labelIds||[]).includes('TRASH')).map(m=>({id:m.id}))};
+            }
             assert.match(args.q,/from:\(b2b-center\.ru\)/);
             assert.strictEqual(args.maxResults,100);
             calls.list++;
-            return {messages:(mailboxMessages || [currentMessage]).map(m=>({id:m.id}))};
+            return {messages:(mailboxMessages || [currentMessage]).filter(m=>
+              !(m.labelIds||[]).includes('SPAM') &&
+              !(m.labelIds||[]).includes('TRASH')).map(m=>({id:m.id}))};
           },
           get: (_user, id, args) => {
             assert.strictEqual(_user,'me');
@@ -868,3 +882,98 @@ process.stdout.write('ALL_APPS_SCRIPT_TESTS_PASS\n');
   assert.strictEqual(e.properties['SERVICEIT_EMAIL_' + MID], 'PENDING');
   assert.strictEqual(e.calls.dispatch.length, 0);
 }
+
+/* Future-only Spam lane: all Gmail, HMAC and HTTP operations are mocked. */
+const SPAM_AUTH = 'mx.google.com; dkim=pass header.i=@b2b-center.ru; ' +
+  'spf=pass smtp.mailfrom=marketplace@b2b-center.ru; dmarc=pass header.from=b2b-center.ru';
+function spamFixture(options={}) {
+  const msg=message(MID,Object.assign({auth:SPAM_AUTH},options));
+  msg.labelIds=['SPAM'];
+  return msg;
+}
+function spamEnvironment(msg,properties={}) {
+  return environment({message:msg,properties:Object.assign({
+    SERVICEIT_AUTOMATION_ENABLED:'YES',
+    SERVICEIT_B2B_SPAM_START_MS:String(CUTOVER+600)
+  },properties)});
+}
+test('Spam lane is disabled unless explicitly activated after direct cutover',()=>{
+  for (const value of ['',String(CUTOVER-1),String(Date.now()+60000),'NaN']) {
+    const e=spamEnvironment(spamFixture(),{SERVICEIT_B2B_SPAM_START_MS:value});
+    e.context.pollAndDispatchB2B();
+    assert.strictEqual(e.calls.spamList,0);
+    assert.strictEqual(e.calls.dispatch.length,0);
+    assert.strictEqual(e.properties['SERVICEIT_EMAIL_'+MID],undefined);
+  }
+});
+test('future authenticated Spam is polled once and existing receipt deduplicates next cycle',()=>{
+  const e=spamEnvironment(spamFixture());
+  const first=e.context.pollAndDispatchB2B();
+  assert.strictEqual(first.spam_messages_visible,1);
+  assert.strictEqual(e.calls.spamList,1);
+  assert.strictEqual(e.calls.dispatch.length,1);
+  const receipt=e.properties.SERVICEIT_SOURCE_1234567;
+  assert.match(receipt,/^DISPATCHED:/);
+  e.context.pollAndDispatchB2B();
+  assert.strictEqual(e.calls.dispatch.length,1);
+  assert.strictEqual(e.properties.SERVICEIT_SOURCE_1234567,receipt);
+  assert.strictEqual(e.context.serviceITB2BDeliveryStatusReadOnly().spam_lane_enabled,true);
+});
+test('old or equal timestamp Spam cannot backfill even if Gmail search returns it',()=>{
+  for (const received of [CUTOVER+599,CUTOVER+600]) {
+    const e=spamEnvironment(spamFixture({internalDate:received}));
+    e.context.pollAndDispatchB2B();
+    assert.strictEqual(e.calls.dispatch.length,0);
+    assert.strictEqual(e.properties.SERVICEIT_SOURCE_1234567,undefined);
+    assert.strictEqual(e.properties['SERVICEIT_EMAIL_'+MID],undefined);
+  }
+});
+test('Spam with duplicate authentication or From headers fails closed',()=>{
+  for (const header of [
+    {name:'Authentication-Results',value:SPAM_AUTH},
+    {name:'From',value:'marketplace@b2b-center.ru'}
+  ]) {
+    const msg=spamFixture();
+    msg.payload.headers.push(header);
+    const e=spamEnvironment(msg);
+    e.context.pollAndDispatchB2B();
+    assert.strictEqual(e.calls.dispatch.length,0);
+    assert.strictEqual(e.properties.SERVICEIT_SOURCE_1234567,undefined);
+    assert.strictEqual(e.properties['SERVICEIT_EMAIL_'+MID],'REVIEW_REQUIRED');
+  }
+});
+test('Spam must have aligned SPF, DKIM and DMARC in the same Google auth header',()=>{
+  for (const auth of [
+    SPAM_AUTH.replace('spf=pass','spf=fail'),
+    SPAM_AUTH.replace('smtp.mailfrom=marketplace@b2b-center.ru','smtp.mailfrom=evil.example'),
+    SPAM_AUTH.replace('dkim=pass','dkim=fail'),
+    SPAM_AUTH.replace('dmarc=pass','dmarc=fail')
+  ]) {
+    const e=spamEnvironment(spamFixture({auth}));
+    e.context.pollAndDispatchB2B();
+    assert.strictEqual(e.calls.dispatch.length,0);
+    assert.strictEqual(e.properties['SERVICEIT_EMAIL_'+MID],'REVIEW_REQUIRED');
+  }
+});
+test('Trash or moved Spam results are ignored at readback even if listed earlier',()=>{
+  for (const labels of [['SPAM','TRASH'],['TRASH'],['INBOX'],[]]) {
+    const msg=spamFixture();
+    msg.labelIds=labels;
+    const e=spamEnvironment(msg);
+    e.context.processMessage_(MID,4,true);
+    assert.strictEqual(e.calls.dispatch.length,0);
+    assert.strictEqual(e.properties['SERVICEIT_EMAIL_'+MID],undefined);
+    assert.strictEqual(e.properties.SERVICEIT_SOURCE_1234567,undefined);
+  }
+});
+test('Spam does not release REVIEW_REQUIRED or replay uncertain source receipts',()=>{
+  const previous='DISPATCH_UNCERTAIN:synthetic-old-dispatch';
+  const e=spamEnvironment(spamFixture(),{SERVICEIT_SOURCE_1234567:previous});
+  e.context.pollAndDispatchB2B();
+  assert.strictEqual(e.calls.dispatch.length,0);
+  assert.strictEqual(e.properties.SERVICEIT_SOURCE_1234567,previous);
+  const quarantined=spamEnvironment(spamFixture(),{['SERVICEIT_EMAIL_'+MID]:'REVIEW_REQUIRED'});
+  quarantined.context.pollAndDispatchB2B();
+  assert.strictEqual(quarantined.calls.dispatch.length,0);
+  assert.strictEqual(quarantined.properties['SERVICEIT_EMAIL_'+MID],'REVIEW_REQUIRED');
+});

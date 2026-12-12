@@ -46,7 +46,9 @@ KINDS = {
         r"|(?:технич\w*|сервисн\w*)\s+(?:поддержк\w*|обслуживан\w*)"
         r".{0,80}(?:сервер\w*|сетев\w*|компьютер\w*|информационн\w*\s+систем\w*|(?:ит|it)[\s-]*инфраструктур\w*)"
         r"|(?:технич\w*|сервисн\w*)\s+(?:обслуживан\w*|поддержк\w*)\s+"
-        r"(?:баз\w*\s+данн\w*|(?<!\w)субд(?!\w))",
+        r"(?:баз\w*\s+данн\w*|(?<!\w)субд(?!\w))"
+        r"|(?<!\w)(?:сервисн\w*\s*(?:\(\s*покопийн\w*\s*\)\s*)?|покопийн\w*\s+)обслуживан\w*\s+печатающ\w*\s+оборудован\w*"
+        r"|(?<!\w)разв[её]ртывани\w*\s+и\s+поддержк\w*\s+программ\w*\s+обеспечен\w*\s+cdp[\s-]*платформ\w*",
         re.I),
     "CRM": re.compile(r"битрикс[\s-]*24|(?<!\w)(?:crm|срм)(?!\w)|amocrm", re.I),
     "KKT_EDO": re.compile(
@@ -59,7 +61,12 @@ KINDS = {
     "SERVERS": re.compile(
         r"сервер\w*|сетев\w*\s+оборудован\w*|коммутатор\w*"
         r"|маршрутизатор\w*|ноутбук\w*|компьютер\w*"
-        r"|рабоч\w*\s+станци\w*|(?<!\w)монитор(?:ы|ов|ам|ами|е|а)?(?!\w)",
+        r"|рабоч\w*\s+станци\w*|(?<!\w)монитор(?:ы|ов|ам|ами|е|а)?(?!\w)"
+        r"|(?<!\w)(?:закупк|поставк|приобретени)\w*\s+(?:ит|it)[\s-]*оборудован\w*"
+        r"|(?<!\w)(?:закупк|поставк|приобретени)\w*\s+систем\w*\s+ленточн\w*\s+хранени\w*\s+данн\w*"
+        r"|(?<!\w)macbook\s+(?:air|pro)(?!\w)"
+        r"|(?<!\w)(?:закупк|поставк|приобретени)\w*\s+планшет\w*"
+        r"|(?<!\w)(?:закупк|поставк|приобретени)\w*\s+пк\s*[+]\s*рабоч\w*\s+мест\w*",
         re.I),
     "CLOUD": re.compile(
         r"облачн\w*\s+(?:сервис\w*|инфраструктур\w*|"
@@ -74,7 +81,8 @@ KINDS = {
         r"лицензи\w*\s+(?:на\s+)?(?:программн\w*\s+"
         r"обеспечен\w*|(?<!\w)по(?!\w))|"
         r"(?:продлени\w*|поставк\w*)\s+"
-        r"(?:лицензи\w*\s+)?(?:microsoft\s*)?(?:teams|m365|office\s*365)",
+        r"(?:лицензи\w*\s+)?(?:microsoft\s*)?(?:teams|m365|office\s*365)"
+        r"|(?<!\w)(?:предоставлени|продлени|приобретени|закупк)\w*\s+подписк\w*\s+на\s+(?:сервис\s+)?chatgpt(?!\w)",
         re.I),
 }
 IT_CONTEXT = re.compile(
@@ -95,7 +103,41 @@ def classify_services(title: str) -> list[str]:
     if not isinstance(title, str):
         return []
     groups = [group for group, pattern in KINDS.items() if pattern.search(title)]
-    if IT_CONTEXT.search(title) and IT_INTEGRATION.search(title):
+    # Narrow B2B product/service titles; category fit is not geography approval.
+    if "LICENSES" not in groups and re.search(
+        r"(?:поставк|сопровождени|адаптаци|продлени|предоставлени)[^\W\d_]*.{0,180}консультант\s*плюс(?!\w)"
+        r"|консультант\s*плюс(?!\w).{0,100}(?:сопровождени|адаптаци|поставк|продлени|лицензи)[^\W\d_]*",
+        title, re.I,
+    ):
+        groups.append("LICENSES")
+    if "LICENSES" not in groups and re.search(
+        r"(?<!\w)лицензи[^\W\d_]*\s+и\s+сертификат[^\W\d_]*\s+тп\s+по\s+infowatch(?!\w)",
+        title, re.I,
+    ):
+        groups.append("LICENSES")
+    if "SERVERS" not in groups and re.fullmatch(
+        r"\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*", title, re.I,
+    ):
+        groups.append("SERVERS")
+    # Explicit enterprise platform support, not generic consulting or training.
+    if "IT_SUPPORT" not in groups and re.search(
+        r"(?<!\w)консультационн\w*\s+услуг\w*\s+sap\s+basis(?!\w)"
+        r"|(?<!\w)технич\w*\s+поддержк\w*\s+suse\s+linux\s+enterprise\s+server(?!\w)",
+        title, re.I,
+    ):
+        groups.append("IT_SUPPORT")
+    # Explicit Dec 8 digest subjects; do not infer geography from the title fit.
+    if "IT_SUPPORT" not in groups and re.search(
+        r"(?<!\w)технич\w*\s+обслуживан\w*\s+печатн\w*\s+оборудован\w*\s+в\s+офис\w*"
+        r"|(?<!\w)технич\w*\s+поддержк\w*\s+программ\w*\s+для\s+эвм\s+pilot-bim(?!\w)",
+        title, re.I,
+    ):
+        groups.append("IT_SUPPORT")
+    print_management = re.search(
+        r"(?<!\w)внедрени\w*\s+по\s+для\s+централизованн\w*\s+управлени\w*\s+и\s+контрол\w*\s+печат\w*,\s*копировани\w*\s+и\s+сканировани\w*",
+        title, re.I,
+    )
+    if (IT_CONTEXT.search(title) and IT_INTEGRATION.search(title)) or print_management:
         groups.append("INTEGRATION")
     return sorted(groups)
 

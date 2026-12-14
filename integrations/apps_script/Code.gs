@@ -127,6 +127,89 @@ function listVendorMessageIds_() {
   return ids;
 }
 
+// Separate, OFF-by-default lane. Set the new timestamp only after verifying
+// the live project and its existing source receipts. Do not reset activation,
+// replay the old Spam backlog, change labels, or include Trash.
+function spamLaneStartMs_() {
+  const props = scriptProperties_();
+  const start = Number(props.getProperty("SERVICEIT_B2B_SPAM_START_MS") || 0);
+  const activation = Number(props.getProperty("SERVICEIT_VPS_B2B_ACTIVATION_MS") || 0);
+  return Number.isSafeInteger(start) && Number.isSafeInteger(activation) &&
+    activation > 0 && start >= activation && start <= Date.now() ? start : 0;
+}
+
+function listVendorSpamMessageIds_() {
+  const start = spamLaneStartMs_();
+  if (!start) return [];
+  const ids = [], seen = {};
+  let pageToken = null;
+  for (let page = 0; page < SERVICEIT_CONFIG.maxPages; page++) {
+    const options = {
+      q: "from:marketplace@b2b-center.ru in:spam -in:trash after:" +
+        String(Math.floor(start / 1000) - 1),
+      labelIds: ["SPAM"],
+      maxResults: SERVICEIT_CONFIG.pageSize,
+      includeSpamTrash: true
+    };
+    if (pageToken) options.pageToken = pageToken;
+    const response = Gmail.Users.Messages.list("me", options);
+    const messages = response && Array.isArray(response.messages) ?
+      response.messages : [];
+    messages.forEach(function (message) {
+      const id = message && message.id;
+      if (typeof id !== "string" || !/^[a-f0-9]{16,24}$/i.test(id)) {
+        throw new Error("SERVICEIT_GMAIL_MESSAGE_ID_INVALID");
+      }
+      if (!seen[id]) {
+        seen[id] = true;
+        ids.push(id);
+      }
+    });
+    pageToken = response && response.nextPageToken ?
+      String(response.nextPageToken) : null;
+    if (!pageToken) return ids;
+  }
+  throw new Error("SERVICEIT_GMAIL_SPAM_BACKLOG_OVER_1000_REVIEW");
+}
+
+function gmailLabels_(message) {
+  return message && Array.isArray(message.labelIds) ? message.labelIds : [];
+}
+
+// Never broaden the trust boundary just by including Spam in the Gmail query.
+// Unlike the ordinary parser's flattened header map, reject ambiguous duplicate
+// From / Authentication-Results headers before inspecting their contents.
+function assertSpamVendorAuthentication_(message) {
+  const list = message && message.payload && Array.isArray(message.payload.headers) ?
+    message.payload.headers : [];
+  function values(name) {
+    return list.filter(function (h) {
+      return h && typeof h.name === "string" &&
+        h.name.toLowerCase() === name;
+    }).map(function (h) { return String(h.value || "").trim(); });
+  }
+  const from = values("from"), auth = values("authentication-results");
+  if (from.length !== 1 || auth.length !== 1 ||
+      !/^(?:[^<>\r\n]*<marketplace@b2b-center\.ru>|marketplace@b2b-center\.ru)$/i.test(from[0]) ||
+      !/^mx\.google\.com\s*;/i.test(auth[0])) {
+    throw new Error("SERVICEIT_SPAM_AUTH_AMBIGUOUS");
+  }
+  const parts = auth[0].split(";").slice(1).map(function (p) { return p.trim(); });
+  function alignedPass(method, domain) {
+    const results = parts.filter(function (p) {
+      return new RegExp("^" + method + "=", "i").test(p);
+    });
+    return results.length === 1 &&
+      new RegExp("^" + method + "=pass(?:\\s|$)", "i").test(results[0]) &&
+      domain.test(results[0]);
+  }
+  if (!alignedPass("dkim", /(?:^|\s)header\.i=@b2b-center\.ru(?:\s|$)/i) ||
+      !alignedPass("dmarc", /(?:^|\s)header\.from=b2b-center\.ru(?:\s|$)/i) ||
+      !alignedPass("spf", /(?:^|\s)smtp\.mailfrom=(?:[a-z0-9._%+-]+@)?b2b-center\.ru(?:\s|$)/i)) {
+    throw new Error("SERVICEIT_SPAM_AUTH_NOT_VERIFIED");
+  }
+}
+
 function decodePart_(data) {
   if (typeof data !== "string" || !data) return "";
   const bytes = Utilities.base64DecodeWebSafe(data);
@@ -356,7 +439,9 @@ function classifyServices_(title) {
     "IT_SUPPORT": new RegExp(
       "(?<!" + WORD + ")(?:ит|it)[\\s-]*(?:аутсорс" + suffix + "|поддержк" + suffix + "|обслуживан" + suffix + "|инфраструктур" + suffix + ")" +
       "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:поддержк" + suffix + "|обслуживан" + suffix + ").{0,80}(?:сервер" + suffix + "|сетев" + suffix + "|компьютер" + suffix + "|информационн" + suffix + "\\s+систем" + suffix + "|(?:ит|it)[\\s-]*инфраструктур" + suffix + ")" +
-      "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:обслуживан" + suffix + "|поддержк" + suffix + ")\\s+(?:баз" + suffix + "\\s+данн" + suffix + "|субд)",
+      "|(?:технич" + suffix + "|сервисн" + suffix + ")\\s+(?:обслуживан" + suffix + "|поддержк" + suffix + ")\\s+(?:баз" + suffix + "\\s+данн" + suffix + "|субд)" +
+      "|(?<!" + WORD + ")(?:сервисн" + suffix + "\\s*(?:\\(\\s*покопийн" + suffix + "\\s*\\)\\s*)?|покопийн" + suffix + "\\s+)обслуживан" + suffix + "\\s+печатающ" + suffix + "\\s+оборудован" + suffix +
+      "|(?<!" + WORD + ")разв[её]ртывани" + suffix + "\\s+и\\s+поддержк" + suffix + "\\s+программ" + suffix + "\\s+обеспечен" + suffix + "\\s+cdp[\\s-]*платформ" + suffix,
       "iu"
     ),
     "CRM": new RegExp("битрикс[\\s-]*24|(?<!" + WORD + ")(?:crm|срм)(?!" + WORD + ")|amocrm", "iu"),
@@ -372,7 +457,12 @@ function classifyServices_(title) {
       "сервер" + suffix + "|сетев" + suffix + "\\s+оборудован" + suffix +
       "|коммутатор" + suffix + "|маршрутизатор" + suffix + "|ноутбук" + suffix +
       "|компьютер" + suffix + "|рабоч" + suffix + "\\s+станци" + suffix +
-      "|монитор(?:ы|ов|ам|ами|е|а)?",
+      "|(?<!" + WORD + ")монитор(?:ы|ов|ам|ами|е|а)?(?!" + WORD + ")" +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+(?:ит|it)[\\s-]*оборудован" + suffix +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+систем" + suffix + "\\s+ленточн" + suffix + "\\s+хранени" + suffix + "\\s+данн" + suffix +
+      "|(?<!" + WORD + ")macbook\\s+(?:air|pro)(?!" + WORD + ")" +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+планшет" + suffix +
+      "|(?<!" + WORD + ")(?:закупк|поставк|приобретени)" + suffix + "\\s+пк\\s*[+]\\s*рабоч" + suffix + "\\s+мест" + suffix,
       "iu"
     ),
     "CLOUD": new RegExp(
@@ -389,13 +479,73 @@ function classifyServices_(title) {
       "|лицензи" + suffix + "\\s+(?:на\\s+)?(?:программн" + suffix +
       "\\s+обеспечен" + suffix + "|по)" +
       "|(?:продлени" + suffix + "|поставк" + suffix +
-      ")\\s+(?:лицензи" + suffix + "\\s+)?(?:microsoft\\s*)?(?:teams|m365|office\\s*365)", "iu"
+      ")\\s+(?:лицензи" + suffix + "\\s+)?(?:microsoft\\s*)?(?:teams|m365|office\\s*365)" +
+      "|(?<!" + WORD + ")(?:предоставлени|продлени|приобретени|закупк)" + suffix + "\\s+подписк" + suffix + "\\s+на\\s+(?:сервис\\s+)?chatgpt(?!" + WORD + ")", "iu"
     )
   };
   const result = [];
   Object.keys(patterns).forEach(function (key) {
     if (patterns[key].test(title)) result.push(key);
   });
+  // Narrow B2B product/service titles; category fit is not geography approval.
+  const consultantPlus = /(?:поставк|сопровождени|адаптаци|продлени|предоставлени)[\p{L}]*.{0,180}консультант\s*плюс(?![\p{L}\p{N}_])|консультант\s*плюс(?![\p{L}\p{N}_]).{0,100}(?:сопровождени|адаптаци|поставк|продлени|лицензи)[\p{L}]*/iu;
+  const vipnetAppliance = /^\s*(?:знз-\d+-\d+\s+)?пак\s+vipnet\s+coordinator\s*\.?\s*$/iu;
+  if (consultantPlus.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
+  const infoWatchSupport = /(?<![\p{L}\p{N}_])лицензи[\p{L}]*\s+и\s+сертификат[\p{L}]*\s+тп\s+по\s+infowatch(?![\p{L}\p{N}_])/iu;
+  if (infoWatchSupport.test(title) && result.indexOf("LICENSES") < 0) result.push("LICENSES");
+  if (vipnetAppliance.test(title) && result.indexOf("SERVERS") < 0) result.push("SERVERS");
+  // Explicit enterprise platform support; no generic consulting or training.
+  const enterpriseSupport = /(?<![\p{L}\p{N}_])консультационн[\p{L}\p{N}_]*\s+услуг[\p{L}\p{N}_]*\s+sap\s+basis(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])технич[\p{L}\p{N}_]*\s+поддержк[\p{L}\p{N}_]*\s+suse\s+linux\s+enterprise\s+server(?![\p{L}\p{N}_])/iu;
+  if (enterpriseSupport.test(title) && result.indexOf("IT_SUPPORT") < 0) result.push("IT_SUPPORT");
+  // Source-backed exact ConsultantPlus catalogue and SKU titles.
+  // The procurement-action variant above retains the stricter brand boundary.
+  // B2B's 13 Nov 2026 digest 4681383 uses a product-only catalogue name.
+  // Keep this exact branded database title; avoid generic articles/jobs.
+  const consultantPlusCatalog = /^\s*консультант\s*плюс\s*\(\s*справочно[- ]правовые\s+базы\s+данных\s*\)\s*\.?\s*$/iu;
+  // A real B2B 23 Nov 2026 digest contains a SKU-only service title:
+  // "-СПС КонсультантПлюс: Версия Проф 5шт.". Anchor the branded product
+  // prefix; ordinary articles and unrelated consultant advertisements stay out.
+  const consultantPlusSku = /^\s*[-–—]?\s*спс\s+консультант\s*плюс\s*:/iu;
+  if ((consultantPlusCatalog.test(title) || consultantPlusSku.test(title)) &&
+      result.indexOf("LICENSES") < 0) {
+    result.push("LICENSES");
+  }
+  // Real B2B 24 Nov titles. These are candidate categories only:
+  // execution geography, deduplication and source receipts remain VPS gates.
+  const explicitVpsRental = /(?:аренд[\p{L}]*|предоставлени[\p{L}]*)\s+(?:вычислительн[\p{L}]*\s+мощност[\p{L}]*\s*\(?\s*)?(?<![\p{L}\p{N}_])vps(?![\p{L}\p{N}_])/iu;
+  const addressGeocodingService = /сервис[\p{L}]*\s+подсказок\s+адресов\s+и\s+геокодировани[\p{L}]*/iu;
+  const siemLicense = /(?:продлени[\p{L}]*|приобретени[\p{L}]*|поставк[\p{L}]*|закупк[\p{L}]*)\s+лицензи[\p{L}]*\s+siem(?![\p{L}\p{N}_])/iu;
+  const websiteSupport = /техническ[\p{L}]*\s+(?:обслуживани[\p{L}]*|поддержк[\p{L}]*)\s+(?:веб[\s-]*)?сайт[\p{L}]*/iu;
+  const addCategory = function (key) {
+    if (result.indexOf(key) < 0) result.push(key);
+  };
+  if (explicitVpsRental.test(title) || addressGeocodingService.test(title)) addCategory("CLOUD");
+  if (siemLicense.test(title)) addCategory("LICENSES");
+  if (websiteSupport.test(title)) addCategory("IT_SUPPORT");
+  // Actual B2B digest 24 Nov, 16:03 MSK: explicit S3 licences and storage support.
+  const s3Licenses = /лицензи[\p{L}]*\s+для\s+систем[\p{L}]*\s+объектн[\p{L}]*\s+хранени[\p{L}]*\s+данных\s+s3(?![\p{L}\p{N}_])/iu;
+  const storageSupport = /(?:экспертн[\p{L}]*|техническ[\p{L}]*)\s+поддержк[\p{L}]*\s+при\s+настройк[\p{L}]*\s+оборудован[\p{L}]*\s+схд(?![\p{L}\p{N}_])/iu;
+  if (s3Licenses.test(title)) addCategory("LICENSES");
+  if (storageSupport.test(title)) addCategory("IT_SUPPORT");
+  // Actual 24 Nov 19:01 MSK digest: fraud detection in remote banking and
+  // explicit VipNET support; not a general payment service or a vacancy.
+  const dboFraudLicense = /лицензи[\p{L}]*\s+для\s+систем[\p{L}]*\s+сбор[\p{L}]*\s+и\s+анализ[\p{L}]*.{0,100}сесси[\p{L}]*\s+дбо(?![\p{L}\p{N}_])/iu;
+  const vipnetSupport = /(?:техническ[\p{L}]*\s+поддержк[\p{L}]*\s+vipnet\s+coordinator(?![\p{L}\p{N}_])|(?:обслуживани[\p{L}]*|обновлени[\p{L}]*)\s+сет[\p{L}]*\s+vipnet(?![\p{L}\p{N}_]))/iu;
+  if (dboFraudLicense.test(title)) addCategory("LICENSES");
+  if (vipnetSupport.test(title)) addCategory("IT_SUPPORT");
+  // Authenticated B2B titles of 25 Nov 2026; candidate fit only.
+  // 4697123: cloud data-centre search, not geography approval.
+  if (/^\s*поиск\s+резервного\s+облачного\s+цода?\s*\.?\s*$/iu.test(title)) addCategory("CLOUD");
+  if (/(?:закупк|поставк|оказани|предоставлени)[\p{L}\p{N}_]*.{0,80}техническ[\p{L}\p{N}_]*\s+поддержк[\p{L}\p{N}_]*.{0,100}(?:vmware|airwatch)(?![\p{L}\p{N}_])/iu.test(title)) addCategory("IT_SUPPORT");
+  if (/(?:закупк|продлени|приобретени|поставк)[\p{L}\p{N}_]*.{0,60}лицензи[\p{L}\p{N}_]*\s+(?:dr[.\s-]*web|codescoring)(?![\p{L}\p{N}_])|оказани[\p{L}\p{N}_]*\s+информационн[\p{L}\p{N}_]*\s+услуг[\p{L}\p{N}_]*\s+с\s+использовани[\p{L}\p{N}_]*\s+систем[\p{L}\p{N}_]*\s+консультант\s*плюс(?![\p{L}\p{N}_])/iu.test(title)) addCategory("LICENSES");
+  if (/^\s*запасн[\p{L}\p{N}_]*\s+част[\p{L}\p{N}_]*\s+и\s+принадлежност[\p{L}\p{N}_]*\s+для\s+пк\s*\.?\s*$|выбор\s+поставщик[\p{L}\p{N}_]*\s+схд\s+ibm\s+(?:storage\s+)?flashsystem(?![\p{L}\p{N}_])/iu.test(title)) addCategory("SERVERS");
+  // Actual B2B digest titles 26 Nov: candidate service fit only, never geography approval.
+  // 4699164 and 4694223: explicit software licences / usage rights, not generic brand mentions.
+  const securityVisionSoarLicense = /^\s*(?:закупк|приобретени|продлени|поставк)[\p{L}]*\s+лицензи[\p{L}]*\s+security\s+vision\s+soar(?![\p{L}\p{N}_])/iu;
+  const evaTeamUsageRights = /^\s*предоставлени[\p{L}]*\s+права\s+использовани[\p{L}]*\s+программ[\p{L}]*\s+для\s+эвм\s*:\s*(?:цифровая\s+экосистема\s+)?eva\s+team(?![\p{L}\p{N}_])/iu;
+  if (securityVisionSoarLicense.test(title) || evaTeamUsageRights.test(title)) addCategory("LICENSES");
+  // Real B2B 27 Nov: exact branded procurement titles, candidate fit only.
+  if (/^\s*лицензи[\p{L}]*\s+workspad\s+и\s+xello\s*\.?\s*$|^\s*приобретени[\p{L}]*\s+и\s+продлени[\p{L}]*\s+по\s+visiology\s*\.?\s*$/iu.test(title)) addCategory("LICENSES");
   const context = new RegExp(
     "(?<!" + WORD + ")1[сc](?!" + WORD + ")|1[сc]:|битрикс[\\s-]*24|" +
     "(?<!" + WORD + ")(?:crm|срм|api|erp|wms|эдо|ккт|ит|it|субд)(?!" + WORD + ")|" +
@@ -412,11 +562,18 @@ function classifyServices_(title) {
     "|обмен" + suffix + "\\s+данными|экстрактор" + suffix,
     "iu"
   );
-  if (context.test(title) && integration.test(title)) result.push("INTEGRATION");
+  // Explicit Dec 8 digest subjects; category fit is not geography approval.
+  const officeSupport = /(?<![\p{L}\p{N}_])технич[\p{L}\p{N}_]*\s+обслуживан[\p{L}\p{N}_]*\s+печатн[\p{L}\p{N}_]*\s+оборудован[\p{L}\p{N}_]*\s+в\s+офис[\p{L}\p{N}_]*|(?<![\p{L}\p{N}_])технич[\p{L}\p{N}_]*\s+поддержк[\p{L}\p{N}_]*\s+программ[\p{L}\p{N}_]*\s+для\s+эвм\s+pilot-bim(?![\p{L}\p{N}_])/iu;
+  if (officeSupport.test(title) && result.indexOf("IT_SUPPORT") < 0) result.push("IT_SUPPORT");
+  const printManagement = /(?<![\p{L}\p{N}_])внедрени[\p{L}\p{N}_]*\s+по\s+для\s+централизованн[\p{L}\p{N}_]*\s+управлени[\p{L}\p{N}_]*\s+и\s+контрол[\p{L}\p{N}_]*\s+печат[\p{L}\p{N}_]*,\s*копировани[\p{L}\p{N}_]*\s+и\s+сканировани[\p{L}\p{N}_]*/iu;
+  if ((context.test(title) && integration.test(title)) || printManagement.test(title)) result.push("INTEGRATION");
   return result.sort();
 }
 
 function parseEmailMessage_(message, messageId) {
+  if (gmailLabels_(message).indexOf("SPAM") >= 0) {
+    assertSpamVendorAuthentication_(message);
+  }
   const headers = messageHeaders_(message);
   const from = String(headers.from || "");
   const senderMatch = from.match(/<?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>?/i);
@@ -541,7 +698,7 @@ function dispatchNotice_(notice, dispatchId) {
   return dispatchId;
 }
 
-function processMessage_(messageId, remainingDispatchBudget) {
+function processMessage_(messageId, remainingDispatchBudget, requireSpam) {
   const props = scriptProperties_();
   const emailKey = "SERVICEIT_EMAIL_" + messageId;
   const current = props.getProperty(emailKey) || "";
@@ -550,6 +707,20 @@ function processMessage_(messageId, remainingDispatchBudget) {
   const message = Gmail.Users.Messages.get("me", messageId, {format: "full"});
   if (!message || message.id !== messageId) {
     throw new Error("SERVICEIT_GMAIL_READBACK_ID_MISMATCH");
+  }
+  const labels = gmailLabels_(message);
+  const isSpam = labels.indexOf("SPAM") >= 0;
+  // Recheck the actual fetched message: Gmail labels may change between list
+  // and get. No marker or POST for Trash, a moved Spam result, or old Spam.
+  if (labels.indexOf("TRASH") >= 0 || (requireSpam && !isSpam)) {
+    return {sent: 0, skipped: 1};
+  }
+  if (isSpam) {
+    const start = spamLaneStartMs_();
+    const received = Number(message.internalDate || 0);
+    if (!start || !Number.isSafeInteger(received) || received <= start) {
+      return {sent: 0, skipped: 1};
+    }
   }
   const parsed = parseEmailMessage_(message, messageId);
   const cutoverMs = Math.max(Number(privateConfig_().cutoverMs),
@@ -628,6 +799,9 @@ function recoverPostCutoverMissedV5_(ids) {
     try {
       const message = Gmail.Users.Messages.get("me", id, {format: "full"});
       if (!message || message.id !== id) continue;
+      const labels = gmailLabels_(message);
+      // The classifier recovery is not a Spam/Trash backlog replay.
+      if (labels.indexOf("SPAM") >= 0 || labels.indexOf("TRASH") >= 0) continue;
       const parsed = parseEmailMessage_(message, id);
       if (parsed.internalDate <= activation) {
         props.setProperty(probeKey, "BEFORE_CUTOVER");
@@ -663,8 +837,14 @@ function pollAndDispatchB2B() {
   if (!lock.tryLock(25000)) return {status: "LOCK_BUSY"};
   try {
     assertMailbox_();
-    const ids = listVendorMessageIds_().reverse();
-    const recovered = recoverPostCutoverMissedV5_(ids);
+    const normalIds = listVendorMessageIds_().reverse();
+    const normalSet = new Set(normalIds);
+    const spamIds = listVendorSpamMessageIds_().reverse().filter(function (id) {
+      return !normalSet.has(id);
+    });
+    const spamSet = new Set(spamIds);
+    const ids = normalIds.concat(spamIds);
+    const recovered = recoverPostCutoverMissedV5_(normalIds);
     const pending = [];
     for (const id of ids) {
       const state = props.getProperty("SERVICEIT_EMAIL_" + id) || "";
@@ -678,7 +858,7 @@ function pollAndDispatchB2B() {
     for (const id of pending) {
       if (budget <= 0) break;
       try {
-        const result = processMessage_(id, budget);
+        const result = processMessage_(id, budget, spamSet.has(id));
         messages++;
         dispatched += result.sent;
         skipped += result.skipped;
@@ -694,6 +874,7 @@ function pollAndDispatchB2B() {
       status: "SERVICEIT_B2B_POLL_OK",
       last_poll_utc: new Date().toISOString(),
       vendor_messages_visible: ids.length,
+      spam_messages_visible: spamIds.length,
       pending_emails_scanned: pending.length,
       messages: messages,
       dispatched: dispatched,
@@ -793,7 +974,7 @@ function serviceITB2BDeliveryStatusReadOnly() {
   let lastResult = {};
   try {
     const parsed = JSON.parse(last);
-    ["status","last_poll_utc","vendor_messages_visible",
+    ["status","last_poll_utc","vendor_messages_visible","spam_messages_visible",
      "pending_emails_scanned","messages","dispatched","review_required",
      "uncertain_dispatches","pending_tenders_deferred",
      "recovered_missed_messages","missed_messages_rechecked"].forEach(function (key) {
@@ -807,6 +988,7 @@ function serviceITB2BDeliveryStatusReadOnly() {
     automation_enabled: props.getProperty("SERVICEIT_AUTOMATION_ENABLED") === "YES",
     vps_direct_enabled: props.getProperty("SERVICEIT_VPS_B2B_DIRECT_ENABLED") === "YES",
     trigger_count: triggerCount,
+    spam_lane_enabled: spamLaneStartMs_() > 0,
     messages_sampled: ids.length,
     states: states,
     last_result: lastResult,
